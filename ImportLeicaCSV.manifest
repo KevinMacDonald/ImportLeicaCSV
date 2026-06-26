@@ -1,0 +1,11 @@
+{
+    "autodeskProduct": "Fusion360",
+    "type": "addin",
+    "id": "b7c4f2a1-9d3e-4a8c-bf21-3e5a7c9d1f04",
+    "author": "Kevin MacDonald",
+    "description": "Fusion add-in for importing Leica CSV survey exports as sketch points with point-number labels and per-point metadata.",
+    "version": "2.0.0",
+    "runOnStartup": false,
+    "supportedOS": "windows|mac",
+    "editEnabled": true
+}

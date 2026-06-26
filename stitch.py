@@ -1,0 +1,722 @@
+#Author-Kevin MacDonald
+#Description-Stitch multiple Leica CSV projects into one coordinate frame by
+#auto-matching shared (overlap) points, then de-duplicate.
+#
+#Pure Python (no adsk, no numpy) so the registration math is unit-testable
+#outside Fusion.  Points are plain dicts: {'num','x','y','z','meta'} with x,y,z
+#in a consistent linear unit (the caller decides; cm when fed from leica.py).
+
+import math
+import os
+import re
+
+
+# ----------------------------------------------------------------------------
+# Small vector / matrix helpers (3x3 rotation as list of 3 lists; vec as tuple)
+# ----------------------------------------------------------------------------
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+def _dist(a, b):
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+def _centroid(pts):
+    n = len(pts)
+    sx = sum(p[0] for p in pts)
+    sy = sum(p[1] for p in pts)
+    sz = sum(p[2] for p in pts)
+    return (sx / n, sy / n, sz / n)
+
+def _matvec(R, v):
+    return (R[0][0] * v[0] + R[0][1] * v[1] + R[0][2] * v[2],
+            R[1][0] * v[0] + R[1][1] * v[1] + R[1][2] * v[2],
+            R[2][0] * v[0] + R[2][1] * v[1] + R[2][2] * v[2])
+
+def apply_transform(R, t, p):
+    """Apply rotation R then translation t to a point (x,y,z)."""
+    rv = _matvec(R, p)
+    return (rv[0] + t[0], rv[1] + t[1], rv[2] + t[2])
+
+def _collinear(a, b, c, tol):
+    """True if the three points are (nearly) collinear within `tol`."""
+    ab = _sub(b, a)
+    ac = _sub(c, a)
+    cross = (ab[1] * ac[2] - ab[2] * ac[1],
+             ab[2] * ac[0] - ab[0] * ac[2],
+             ab[0] * ac[1] - ab[1] * ac[0])
+    cmag = math.sqrt(cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2)
+    abmag = math.sqrt(ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2)
+    if abmag < tol:
+        return True                      # two points coincide -> degenerate
+    return (cmag / abmag) < tol          # perpendicular distance of c from line ab
+
+def compose(R1, t1, R2, t2):
+    """Compose two transforms: result(p) = T1(T2(p))."""
+    R = [[sum(R1[i][k] * R2[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    t = (
+        R1[0][0] * t2[0] + R1[0][1] * t2[1] + R1[0][2] * t2[2] + t1[0],
+        R1[1][0] * t2[0] + R1[1][1] * t2[1] + R1[1][2] * t2[2] + t1[1],
+        R1[2][0] * t2[0] + R1[2][1] * t2[1] + R1[2][2] * t2[2] + t1[2],
+    )
+    return (R, t)
+
+
+# ----------------------------------------------------------------------------
+# Horn's absolute-orientation method: best rigid rotation mapping src -> dst.
+# ----------------------------------------------------------------------------
+
+def _quat_to_R(q):
+    w, x, y, z = q
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    if n == 0:
+        return [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    w, x, y, z = w / n, x / n, y / n, z / n
+    return [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w),     2 * (x * z + y * w)],
+        [2 * (x * y + z * w),     1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y)],
+    ]
+
+def _dominant_eigenvector_4x4(N):
+    """Largest-eigenvalue eigenvector of a symmetric 4x4 via shifted power iteration."""
+    # Shift so all eigenvalues are positive => dominant magnitude == most positive.
+    shift = 1.0 + max(sum(abs(N[i][j]) for j in range(4)) for i in range(4))
+    M = [[N[i][j] + (shift if i == j else 0.0) for j in range(4)] for i in range(4)]
+
+    v = [1.0, 0.4, 0.2, 0.1]
+    for _ in range(300):
+        w = [sum(M[i][j] * v[j] for j in range(4)) for i in range(4)]
+        norm = math.sqrt(sum(c * c for c in w))
+        if norm == 0:
+            break
+        w = [c / norm for c in w]
+        if sum(abs(w[i] - v[i]) for i in range(4)) < 1e-12:
+            v = w
+            break
+        v = w
+    return v  # (w, x, y, z)
+
+def _horn_rotation(src_c, dst_c):
+    """Rotation (3x3) best mapping centered src points onto centered dst points."""
+    Sxx = Sxy = Sxz = Syx = Syy = Syz = Szx = Szy = Szz = 0.0
+    for s, d in zip(src_c, dst_c):
+        Sxx += s[0] * d[0]; Sxy += s[0] * d[1]; Sxz += s[0] * d[2]
+        Syx += s[1] * d[0]; Syy += s[1] * d[1]; Syz += s[1] * d[2]
+        Szx += s[2] * d[0]; Szy += s[2] * d[1]; Szz += s[2] * d[2]
+
+    N = [
+        [Sxx + Syy + Szz, Syz - Szy,        Szx - Sxz,        Sxy - Syx],
+        [Syz - Szy,       Sxx - Syy - Szz,  Sxy + Syx,        Szx + Sxz],
+        [Szx - Sxz,       Sxy + Syx,       -Sxx + Syy - Szz,  Syz + Szy],
+        [Sxy - Syx,       Szx + Sxz,        Syz + Szy,       -Sxx - Syy + Szz],
+    ]
+    q = _dominant_eigenvector_4x4(N)
+    return _quat_to_R(q)
+
+def rigid_transform(src, dst):
+    """
+    Best rigid transform (R, t) with dst[i] ~= R*src[i] + t, for corresponding
+    point lists src and dst (each a list of (x,y,z), same length >= 3).
+    """
+    cs = _centroid(src)
+    cd = _centroid(dst)
+    src_c = [_sub(p, cs) for p in src]
+    dst_c = [_sub(p, cd) for p in dst]
+    R = _horn_rotation(src_c, dst_c)
+    Rcs = _matvec(R, cs)
+    t = (cd[0] - Rcs[0], cd[1] - Rcs[1], cd[2] - Rcs[2])
+    return (R, t)
+
+def rmsd(src, dst, R, t):
+    """Root-mean-square alignment error of corresponding points under (R,t)."""
+    if not src:
+        return 0.0
+    total = 0.0
+    for s, d in zip(src, dst):
+        total += _dist(apply_transform(R, t, s), d) ** 2
+    return math.sqrt(total / len(src))
+
+
+# ----------------------------------------------------------------------------
+# Inlier counting and correspondence-based registration (RANSAC-like).
+# ----------------------------------------------------------------------------
+
+def _count_inliers(B, A, R, t, tol):
+    """Map B by (R,t) and greedily match to nearest unused A point within tol."""
+    usedA = set()
+    matches = []   # (bIndex, aIndex)
+    for bi, b in enumerate(B):
+        tb = apply_transform(R, t, b)
+        bestA = -1
+        bestD = tol
+        for ai, a in enumerate(A):
+            if ai in usedA:
+                continue
+            d = _dist(tb, a)
+            if d <= bestD:
+                bestD = d
+                bestA = ai
+        if bestA >= 0:
+            usedA.add(bestA)
+            matches.append((bi, bestA))
+    return matches
+
+def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=200000, max_tilt_deg=None):
+    """
+    Find the rigid transform mapping project B's points into project A's frame
+    by auto-matching shared points (no labels).  Returns a dict:
+       {'R','t','inliers','matches','rmsd'}  or None if no acceptable alignment.
+
+    matches: list of (bIndex, aIndex) corresponding points.
+
+    Stops early once an alignment with >= good_enough inliers is found (true
+    neighbours are found quickly); non-neighbours fall through cheaply because
+    few distance-consistent triples exist by coincidence.
+    """
+    A = [(p['x'], p['y'], p['z']) for p in ptsA]
+    B = [(p['x'], p['y'], p['z']) for p in ptsB]
+    nA, nB = len(A), len(B)
+    if nA < 3 or nB < 3:
+        return None
+
+    # Precompute A pairwise distances and bucket A pairs by distance for pruning.
+    Ad = [[_dist(A[i], A[j]) for j in range(nA)] for i in range(nA)]
+    buckets = {}
+    for i in range(nA):
+        for j in range(nA):
+            if i == j:
+                continue
+            key = int(Ad[i][j] / tol)
+            buckets.setdefault(key, []).append((i, j))
+
+    def a_pairs_near(d):
+        key = int(d / tol)
+        out = []
+        for k in (key - 1, key, key + 1):
+            out.extend(buckets.get(k, ()))
+        return out
+
+    best = None
+    bestInliers = min_overlap - 1
+    hypotheses = 0
+
+    def _stop():
+        return hypotheses >= max_hypotheses or bestInliers >= good_enough
+
+    for k in range(nB):
+        for l in range(k + 1, nB):
+            dB = _dist(B[k], B[l])
+            for (i, j) in a_pairs_near(dB):
+                if abs(Ad[i][j] - dB) > tol:
+                    continue
+                # Need a third correspondence to fix the rotation.
+                for m in range(nB):
+                    if m == k or m == l:
+                        continue
+                    dkm = _dist(B[k], B[m])
+                    dlm = _dist(B[l], B[m])
+                    for n in range(nA):
+                        if n == i or n == j:
+                            continue
+                        if abs(Ad[i][n] - dkm) > tol or abs(Ad[j][n] - dlm) > tol:
+                            continue
+                        R, t = rigid_transform([B[k], B[l], B[m]], [A[i], A[j], A[n]])
+                        hypotheses += 1
+                        # Leveled captures share the vertical, so a correct match
+                        # barely tips Z.  Reject hypotheses that tilt it too far.
+                        if max_tilt_deg is not None and vertical_tilt_deg(R) > max_tilt_deg:
+                            if _stop():
+                                break
+                            continue
+                        matches = _count_inliers(B, A, R, t, tol)
+                        if len(matches) > bestInliers:
+                            bestInliers = len(matches)
+                            best = (R, t, matches)
+                        if _stop():
+                            break
+                    if _stop():
+                        break
+                if _stop():
+                    break
+            if _stop():
+                break
+        if _stop():
+            break
+
+    if best is None:
+        return None
+
+    R, t, matches = best
+    # Refit using ALL inlier correspondences for a least-squares transform.
+    if len(matches) >= 3:
+        srcM = [B[bi] for (bi, ai) in matches]
+        dstM = [A[ai] for (bi, ai) in matches]
+        R, t = rigid_transform(srcM, dstM)
+        matches = _count_inliers(B, A, R, t, tol)
+        srcM = [B[bi] for (bi, ai) in matches]
+        dstM = [A[ai] for (bi, ai) in matches]
+        err = rmsd(srcM, dstM, R, t)
+    else:
+        err = 0.0
+
+    # Final guard: the refit must still respect the shared-vertical constraint.
+    if max_tilt_deg is not None and vertical_tilt_deg(R) > max_tilt_deg:
+        return None
+
+    return {'R': R, 't': t, 'inliers': len(matches), 'matches': matches, 'rmsd': err}
+
+
+def _yaw_matrix(theta):
+    c, s = math.cos(theta), math.sin(theta)
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+def register_yaw2(ptsB, ptsA, tol):
+    """
+    Last-resort registration from only TWO shared points, assuming both frames
+    share the vertical (Z) axis (gravity-leveled captures) so the rotation is a
+    pure yaw about Z.
+
+    This is AMBIGUOUS by nature -- with two points there is no third measurement
+    to verify against, so a coincidental pair can match.  Candidates are gated on
+    matching 3D distance, matching vertical separation (preserved under yaw), and
+    a non-vertical baseline (so the yaw angle is well-defined).  Use only as a
+    fallback and flag the result as a warning.
+
+    Returns {'R','t','inliers','matches','rmsd'} (inliers >= 2) or None.
+    """
+    A = [(p['x'], p['y'], p['z']) for p in ptsA]
+    B = [(p['x'], p['y'], p['z']) for p in ptsB]
+    nA, nB = len(A), len(B)
+    if nA < 2 or nB < 2:
+        return None
+
+    best = None
+    bestInliers = 1
+    for k in range(nB):
+        for l in range(k + 1, nB):
+            dB = _dist(B[k], B[l])
+            dzB = B[l][2] - B[k][2]
+            hbx, hby = B[l][0] - B[k][0], B[l][1] - B[k][1]
+            hdB = math.hypot(hbx, hby)
+            if hdB < tol:                 # near-vertical baseline -> yaw undefined
+                continue
+            angB = math.atan2(hby, hbx)
+            for i in range(nA):
+                for j in range(nA):
+                    if i == j:
+                        continue
+                    if abs(_dist(A[i], A[j]) - dB) > tol:
+                        continue
+                    if abs((A[j][2] - A[i][2]) - dzB) > tol:   # vertical must match
+                        continue
+                    theta = math.atan2(A[j][1] - A[i][1], A[j][0] - A[i][0]) - angB
+                    R = _yaw_matrix(theta)
+                    RBk = _matvec(R, B[k])
+                    t = (A[i][0] - RBk[0], A[i][1] - RBk[1], A[i][2] - RBk[2])
+                    matches = _count_inliers(B, A, R, t, tol)
+                    if len(matches) >= 2:
+                        srcM = [B[b] for (b, a) in matches]
+                        dstM = [A[a] for (b, a) in matches]
+                        err = rmsd(srcM, dstM, R, t)
+                        if (len(matches) > bestInliers or
+                                (best is not None and len(matches) == bestInliers and err < best['rmsd'])):
+                            bestInliers = len(matches)
+                            best = {'R': R, 't': t, 'inliers': len(matches),
+                                    'matches': matches, 'rmsd': err}
+    return best
+
+
+# ----------------------------------------------------------------------------
+# Multi-project stitching: adjacency graph -> global frame -> de-dupe.
+# ----------------------------------------------------------------------------
+
+_IDENTITY = ([[1, 0, 0], [0, 1, 0], [0, 0, 1]], (0.0, 0.0, 0.0))
+
+def vertical_tilt_deg(R):
+    """
+    Angle (degrees) by which rotation R tips the vertical (Z) axis.  For captures
+    that were all gravity-leveled, the inter-project rotation is a pure heading
+    (yaw) about Z, so this should be ~0 for a correct match.
+    """
+    c = max(-1.0, min(1.0, R[2][2]))   # R applied to (0,0,1), dotted with (0,0,1)
+    return math.degrees(math.acos(c))
+
+
+def node_degrees(n, edges):
+    """Number of overlap edges touching each project."""
+    deg = [0] * n
+    for (i, j) in edges:
+        deg[i] += 1
+        deg[j] += 1
+    return deg
+
+def connected_components(n, edges):
+    """Group projects into connected components (union-find over overlap edges)."""
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for (i, j) in edges:
+        ra, rb = find(i), find(j)
+        if ra != rb:
+            parent[ra] = rb
+
+    comps = {}
+    for i in range(n):
+        comps.setdefault(find(i), []).append(i)
+    return list(comps.values())
+
+def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5.0):
+    """
+    For every pair of projects, register them and record the overlap.
+    Returns edges: dict (i,j)->{'inliers','R','t','rmsd'} mapping j into i's frame.
+
+    A 3D rigid transform needs >= 3 non-collinear correspondences.  We always look
+    for more (4+ is preferred automatically by the max-overlap spanning tree), but
+    settle for 3 -- provided the minimal match is well-conditioned: the 3 points
+    must be non-collinear AND align tightly (low residual), so a coincidental
+    3-point match can't be accepted.
+    """
+    if rmsd_gate is None:
+        rmsd_gate = tol * 0.6
+    edges = {}
+    n = len(projects)
+    for i in range(n):
+        for j in range(i + 1, n):
+            res = register(projects[j]['points'], projects[i]['points'], tol, min_overlap,
+                           max_tilt_deg=max_tilt_deg)
+            if not res or res['inliers'] < min_overlap:
+                continue
+
+            # Extra safety for a minimal (exactly 3-point) match.
+            if res['inliers'] == 3:
+                ai = [projects[i]['points'][a] for (b, a) in res['matches']]
+                pa = [(p['x'], p['y'], p['z']) for p in ai]
+                if len(pa) >= 3 and _collinear(pa[0], pa[1], pa[2], tol):
+                    continue
+                if res['rmsd'] > rmsd_gate:
+                    continue
+
+            edges[(i, j)] = {'inliers': res['inliers'], 'R': res['R'],
+                             't': res['t'], 'rmsd': res['rmsd']}
+    return edges
+
+def _global_transforms(n, edges, root=0):
+    """
+    Build a max-overlap spanning tree from edges and compose transforms that map
+    each project into the root frame.  Returns (transforms, used_edges, connected).
+    transforms[i] = (R,t) mapping project i -> root frame, or None if unreachable.
+    """
+    # Adjacency with both directions; weight = inliers.
+    adj = {i: [] for i in range(n)}
+    for (i, j), e in edges.items():
+        adj[i].append((j, e['inliers'], e['R'], e['t'], False))   # j in i frame
+        adj[j].append((i, e['inliers'], e['R'], e['t'], True))    # need inverse
+
+    transforms = [None] * n
+    transforms[root] = _IDENTITY
+    used_edges = []
+    # Greedy Prim-like growth choosing the strongest overlap edge to a new node.
+    visited = {root}
+    while len(visited) < n:
+        bestEdge = None  # (weight, fromNode, toNode, R, t, inverse)
+        for u in visited:
+            for (v, w, R, t, inverse) in adj[u]:
+                if v in visited:
+                    continue
+                if bestEdge is None or w > bestEdge[0]:
+                    bestEdge = (w, u, v, R, t, inverse)
+        if bestEdge is None:
+            break  # disconnected remainder
+        w, u, v, R, t, inverse = bestEdge
+        if inverse:
+            # Edge stored as v-in-u? Actually here R,t map (the i<j child) into parent.
+            # adj entry with inverse=True means stored transform maps u into v's frame,
+            # so to map v into u's frame we invert it.
+            Rt = [[R[c][r] for c in range(3)] for r in range(3)]   # R^T
+            tt = (-(Rt[0][0] * t[0] + Rt[0][1] * t[1] + Rt[0][2] * t[2]),
+                  -(Rt[1][0] * t[0] + Rt[1][1] * t[1] + Rt[1][2] * t[2]),
+                  -(Rt[2][0] * t[0] + Rt[2][1] * t[1] + Rt[2][2] * t[2]))
+            Rmap, tmap = Rt, tt
+        else:
+            Rmap, tmap = R, t
+        # transforms[v] = transforms[u] ∘ (v -> u)
+        Ru, tu = transforms[u]
+        transforms[v] = compose(Ru, tu, Rmap, tmap)
+        used_edges.append((u, v, w))
+        visited.add(v)
+
+    connected = len(visited) == n
+    return transforms, used_edges, connected
+
+def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0):
+    """
+    Stitch all projects into one frame.
+
+    projects: list of {'name', 'points':[{'num','x','y','z','meta'}...]}
+    root: index of the reference project, or None to auto-pick the most-connected
+          project in the largest component.
+
+    Returns dict with:
+       'root'         : chosen root index
+       'transforms'   : per-project (R,t) into root frame (or None if unreachable)
+       'edges'        : all overlap edges
+       'used_edges'   : spanning-tree edges actually used
+       'components'   : connected components (lists of project indices)
+       'unmatched'    : project indices not linked into the root frame
+       'connected'    : bool, were all projects linked
+       'global_points': every linked point transformed into the root frame, each:
+                        {'num','x','y','z','meta','project','pindex'}
+    """
+    n = len(projects)
+    edges = build_adjacency(projects, tol, min_overlap, max_tilt_deg=max_tilt_deg)
+
+    if root is None:
+        comps = connected_components(n, edges)
+        largest = max(comps, key=len) if comps else [0]
+        deg = node_degrees(n, edges)
+        root = max(largest, key=lambda i: deg[i])
+
+    transforms, used_edges, connected = _global_transforms(n, edges, root)
+
+    # Fallback: link any still-orphaned project with a 2-point shared-vertical
+    # match (warned, unverified).  Newly-linked projects can in turn anchor others.
+    two_point_edges = []
+    if allow_two_point:
+        progress = True
+        while progress:
+            progress = False
+            linked = [i for i in range(n) if transforms[i] is not None]
+            for orphan in [i for i in range(n) if transforms[i] is None]:
+                best = None
+                for c in linked:
+                    res = register_yaw2(projects[orphan]['points'], projects[c]['points'], tol)
+                    if res and (best is None or res['inliers'] > best['inliers'] or
+                                (res['inliers'] == best['inliers'] and res['rmsd'] < best['rmsd'])):
+                        res = dict(res)
+                        res['parent'] = c
+                        best = res
+                if best is not None:
+                    Rc, tc = transforms[best['parent']]
+                    transforms[orphan] = compose(Rc, tc, best['R'], best['t'])
+                    two_point_edges.append((best['parent'], orphan,
+                                            best['inliers'], best['rmsd']))
+                    progress = True
+
+    unmatched = [i for i in range(n) if transforms[i] is None]
+
+    global_points = []
+    for pi, proj in enumerate(projects):
+        T = transforms[pi]
+        if T is None:
+            continue
+        R, t = T
+        for p in proj['points']:
+            gx = apply_transform(R, t, (p['x'], p['y'], p['z']))
+            global_points.append({
+                'num': p['num'], 'x': gx[0], 'y': gx[1], 'z': gx[2],
+                'meta': p['meta'], 'project': proj.get('name', str(pi)), 'pindex': pi,
+            })
+
+    return {'root': root, 'transforms': transforms, 'edges': edges,
+            'used_edges': used_edges, 'components': connected_components(n, edges),
+            'unmatched': unmatched, 'connected': connected,
+            'two_point_edges': two_point_edges, 'global_points': global_points}
+
+
+# ----------------------------------------------------------------------------
+# Per-project label tags derived from the folder name (e.g. "2026-06-25 12-10-22").
+# ----------------------------------------------------------------------------
+
+def project_tag(folder_name, mode='MMSS'):
+    """
+    Derive a short project tag from a folder name like '2026-06-25 12-10-22'.
+
+    mode 'MMSS'   -> '10-22'      (minute-second)
+         'HHMM'   -> '12-10'      (hour-minute)
+         'HHMMSS' -> '12-10-22'   (full time)
+
+    Falls back to a sanitised folder name if the timestamp can't be parsed.
+    """
+    base = os.path.basename(folder_name.rstrip('/\\'))
+
+    # Leica folders are 'YYYY-MM-DD HH-MM-SS'; the time is the part after the
+    # space, so parse that token (avoids matching the date's digits).
+    tokens = base.split()
+    candidate = tokens[-1] if tokens else base
+    m = re.match(r'(\d{1,2})-(\d{2})-(\d{2})', candidate)
+    if m:
+        hh, mm, ss = m.group(1), m.group(2), m.group(3)
+        if mode == 'HHMM':
+            return hh + '-' + mm
+        if mode == 'HHMMSS':
+            return hh + '-' + mm + '-' + ss
+        return mm + '-' + ss   # MMSS (default)
+
+    # Fallback: sanitise the folder name to something label-safe.
+    return re.sub(r'[^0-9A-Za-z_-]+', '_', base) or 'proj'
+
+
+def assign_unique_tags(folder_names, mode='MMSS'):
+    """
+    Map each folder name to a unique tag.  If two folders produce the same tag,
+    later ones get a '-b', '-c', ... suffix (in input order) so labels stay unique.
+    """
+    tags = {}
+    seen = {}
+    for name in folder_names:
+        base = project_tag(name, mode)
+        if base not in seen:
+            seen[base] = 0
+            tags[name] = base
+        else:
+            seen[base] += 1
+            suffix = chr(ord('a') + seen[base])   # b, c, d, ...
+            tags[name] = base + '-' + suffix
+    return tags
+
+
+def build_match_report(projects, tags, merged, unmatched=None, two_point_edges=None):
+    """
+    Build a human-readable text report of the stitch.
+
+    For each (stitched) project it lists:
+      Matches:   '<kept> --> <deduped>' for each shared point this project kept
+                 (the kept point is from the earliest project; the arrow target
+                 was removed as a duplicate).
+      Remaining: this project's points that survived but matched nothing
+                 (its unique contribution).
+    A project whose points were all kept by earlier projects (a leapfrog) shows
+    neither list.  Unmatched projects are listed at the end.
+
+    projects : [{'name': folderPath, ...}]
+    tags     : {folderPath: 'MM-SS'}
+    merged   : dedupe() output (clusters with 'sources' = [{project,num,meta}...])
+    unmatched: list of project indices not stitched
+    """
+    unmatched = unmatched or []
+    two_point_edges = two_point_edges or []
+    unmatchedFolders = set(projects[i]['name'] for i in unmatched)
+
+    # Map each 2-point-linked (child) project to its parent + fit, for warnings.
+    twoPointChild = {}
+    for (parent, child, inl, err) in two_point_edges:
+        twoPointChild[projects[child]['name']] = (projects[parent]['name'], err)
+
+    def label(src):
+        num = str(src['num']) if src['num'] else '?'
+        return tags.get(src['project'], '?') + '_' + num
+
+    per = {p['name']: {'matches': [], 'cleanup': [], 'remaining': []} for p in projects}
+    for c in merged:
+        srcs = c['sources']
+        primary = srcs[0]                      # earliest occurrence -> kept
+        proj = primary['project']
+        if proj not in per:
+            continue
+        isSeam = len(set(s['project'] for s in srcs)) > 1   # spans >1 project
+        kept = label(primary) + ('*' if isSeam else '')      # '*' marks a cross-project seam
+        crossSrcs = [s for s in srcs[1:] if s['project'] != proj]   # other projects -> Matches
+        sameSrcs = [s for s in srcs[1:] if s['project'] == proj]    # same project -> Clean-up
+        for d in crossSrcs:
+            per[proj]['matches'].append((kept, label(d)))
+        for d in sameSrcs:
+            per[proj]['cleanup'].append((kept, label(d)))
+        if not crossSrcs:                       # not a cross-project seam -> a surviving point
+            per[proj]['remaining'].append(kept)
+
+    lines = ['Stitch match report', '=' * 40, '']
+
+    if two_point_edges:
+        lines.append('WARNING: 2-point links (shared-vertical assumption, UNVERIFIED - check these):')
+        for (parent, child, inl, err) in two_point_edges:
+            lines.append('  {} linked to {} by ONLY 2 shared points (fit {:.2f} cm)'.format(
+                tags.get(projects[child]['name'], '?'),
+                tags.get(projects[parent]['name'], '?'), err))
+        lines.append('')
+
+    for p in projects:
+        folder = p['name']
+        if folder in unmatchedFolders:
+            continue
+        info = per[folder]
+        header = 'Project: ' + os.path.basename(folder) + '   (tag ' + tags.get(folder, '?') + ')'
+        if folder in twoPointChild:
+            parentFolder, err = twoPointChild[folder]
+            header += '   [WARNING: 2-point link to ' + tags.get(parentFolder, '?') + ']'
+        lines.append(header)
+        if info['matches']:
+            lines.append('Matches:')
+            for kept, dupe in info['matches']:
+                lines.append('  ' + kept + ' --> ' + dupe)
+        if info['cleanup']:
+            lines.append('Clean-up (duplicate shots within this project, removed):')
+            for kept, dupe in info['cleanup']:
+                lines.append('  ' + kept + ' --> ' + dupe)
+        if info['remaining']:
+            lines.append('Remaining:')
+            for lbl in info['remaining']:
+                lines.append('  ' + lbl)
+        if not info['matches'] and not info['cleanup'] and not info['remaining']:
+            lines.append('  (leapfrog - all of this project\'s points were kept under earlier projects)')
+        lines.append('')
+
+    if unmatched:
+        lines.append('Unmatched projects (not stitched):')
+        for i in unmatched:
+            lines.append('  ' + os.path.basename(projects[i]['name']))
+        lines.append('')
+
+    return '\n'.join(lines)
+
+
+def normalize_lowest_origin(points):
+    """
+    Translate points (dicts with 'x','y','z') so the lowest-Z point sits at the
+    origin (0,0,0); every other point then has Z >= 0.  Modifies in place and
+    returns the (sx,sy,sz) shift that was subtracted.
+    """
+    if not points:
+        return (0.0, 0.0, 0.0)
+    low = min(points, key=lambda p: p['z'])
+    sx, sy, sz = low['x'], low['y'], low['z']
+    for p in points:
+        p['x'] -= sx
+        p['y'] -= sy
+        p['z'] -= sz
+    return (sx, sy, sz)
+
+
+def dedupe(global_points, tol):
+    """
+    Cluster points within tol of each other (greedy) and merge each cluster into
+    a single point.  Position is the cluster average; metadata keeps every source
+    contribution.  Returns a list of merged points, each:
+       {'x','y','z','sources':[{project,num,meta}...], 'count'}
+    """
+    clusters = []  # each: {'sum':[x,y,z], 'n':int, 'center':(x,y,z), 'sources':[...]}
+    for p in global_points:
+        pt = (p['x'], p['y'], p['z'])
+        placed = False
+        for c in clusters:
+            if _dist(pt, c['center']) <= tol:
+                c['sum'][0] += pt[0]; c['sum'][1] += pt[1]; c['sum'][2] += pt[2]
+                c['n'] += 1
+                c['center'] = (c['sum'][0] / c['n'], c['sum'][1] / c['n'], c['sum'][2] / c['n'])
+                c['sources'].append({'project': p['project'], 'num': p['num'], 'meta': p['meta']})
+                placed = True
+                break
+        if not placed:
+            clusters.append({'sum': [pt[0], pt[1], pt[2]], 'n': 1, 'center': pt,
+                             'sources': [{'project': p['project'], 'num': p['num'], 'meta': p['meta']}]})
+
+    merged = []
+    for c in clusters:
+        merged.append({'x': c['center'][0], 'y': c['center'][1], 'z': c['center'][2],
+                       'sources': c['sources'], 'count': c['n']})
+    return merged
