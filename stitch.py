@@ -38,18 +38,69 @@ def apply_transform(R, t, p):
     rv = _matvec(R, p)
     return (rv[0] + t[0], rv[1] + t[1], rv[2] + t[2])
 
-def _collinear(a, b, c, tol):
-    """True if the three points are (nearly) collinear within `tol`."""
-    ab = _sub(b, a)
-    ac = _sub(c, a)
-    cross = (ab[1] * ac[2] - ab[2] * ac[1],
-             ab[2] * ac[0] - ab[0] * ac[2],
-             ab[0] * ac[1] - ab[1] * ac[0])
-    cmag = math.sqrt(cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2)
-    abmag = math.sqrt(ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2)
-    if abmag < tol:
-        return True                      # two points coincide -> degenerate
-    return (cmag / abmag) < tol          # perpendicular distance of c from line ab
+def _sym3x3_eigenvalues(a, d, f, b, c, e):
+    """
+    Eigenvalues of the symmetric 3x3 [[a,b,c],[b,d,e],[c,e,f]] via the standard
+    closed-form (trigonometric) solution -- pure Python, no numpy.  Returned
+    unsorted.
+    """
+    p1 = b * b + c * c + e * e
+    if p1 == 0.0:                       # already diagonal
+        return [a, d, f]
+    q = (a + d + f) / 3.0
+    p2 = (a - q) ** 2 + (d - q) ** 2 + (f - q) ** 2 + 2 * p1
+    p = math.sqrt(p2 / 6.0)
+    # B = (1/p)(A - qI); det(B) feeds the angle.
+    ba, bd, bf = (a - q) / p, (d - q) / p, (f - q) / p
+    bb, bc, be = b / p, c / p, e / p
+    detB = (ba * (bd * bf - be * be)
+            - bb * (bb * bf - be * bc)
+            + bc * (bb * be - bd * bc))
+    r = max(-1.0, min(1.0, detB / 2.0))
+    phi = math.acos(r) / 3.0
+    eig1 = q + 2 * p * math.cos(phi)
+    eig3 = q + 2 * p * math.cos(phi + 2 * math.pi / 3)
+    eig2 = 3 * q - eig1 - eig3          # trace = sum of eigenvalues
+    return [eig1, eig2, eig3]
+
+
+def principal_extents(pts):
+    """
+    RMS spread of `pts` along their three principal axes, descending
+    (s1 >= s2 >= s3), in the same linear unit as the points.
+
+    s2 near 0  => the points are (nearly) collinear  -- a line of control.
+    s3 near 0  => the points are (nearly) coplanar    -- a single face/plane.
+
+    A rigid alignment cannot pin down rotation about a line of control points,
+    so a large s2 (well out-of-line spread) is what makes a match well posed.
+    """
+    n = len(pts)
+    if n < 2:
+        return (0.0, 0.0, 0.0)
+    cx, cy, cz = _centroid(pts)
+    cxx = cxy = cxz = cyy = cyz = czz = 0.0
+    for p in pts:
+        dx, dy, dz = p[0] - cx, p[1] - cy, p[2] - cz
+        cxx += dx * dx; cxy += dx * dy; cxz += dx * dz
+        cyy += dy * dy; cyz += dy * dz; czz += dz * dz
+    cxx /= n; cxy /= n; cxz /= n; cyy /= n; cyz /= n; czz /= n
+    evals = _sym3x3_eigenvalues(cxx, cyy, czz, cxy, cxz, cyz)
+    evals = sorted((e if e > 0.0 else 0.0 for e in evals), reverse=True)
+    return (math.sqrt(evals[0]), math.sqrt(evals[1]), math.sqrt(evals[2]))
+
+
+def is_collinear_set(pts, tol):
+    """
+    True if `pts` collapse to a line: the out-of-line RMS spread (s2) is below
+    `tol` (so the control is, to within measurement noise, a single line and the
+    rotation about it is unconstrained).  Works for any number of points.
+    """
+    if len(pts) < 3:
+        return True
+    _s1, s2, _s3 = principal_extents(pts)
+    return s2 < tol
+
 
 def compose(R1, t1, R2, t2):
     """Compose two transforms: result(p) = T1(T2(p))."""
@@ -162,6 +213,39 @@ def _count_inliers(B, A, R, t, tol):
             matches.append((bi, bestA))
     return matches
 
+_COND_FULL = 0.15   # s2/s1 at/above which a control set counts as fully
+                    # conditioned (no penalty).  Real face-on captures sit at
+                    # ~0.36-0.47, so genuine matches are never demoted.
+
+def _match_quality(matches, A, tol):
+    """
+    Conditioning-weighted quality of a set of correspondences.
+
+    Returns (eff, conditioned):
+      eff         - inlier count scaled DOWN as the matched control points
+                    collapse toward a line (out-of-line spread s2 -> 0).  This
+                    lets a smaller, well-spread set outrank a larger but
+                    near-collinear one -- the out-of-plane points that actually
+                    pin down the rotation win.
+      conditioned - True once the set is comfortably out-of-line
+                    (s2/s1 >= _COND_FULL).  Only such matches may trip the early
+                    exit, so the search keeps hunting for out-of-line points
+                    instead of settling on a degenerate line of control.
+
+    Coplanar sets (small s3) are NOT penalised: a single captured face is planar
+    yet perfectly well posed for alignment.  Only collinearity is degenerate.
+    """
+    count = len(matches)
+    if count < 3:
+        return (float(count), False)
+    pts = [A[ai] for (_bi, ai) in matches]
+    s1, s2, _s3 = principal_extents(pts)
+    if s1 <= 0.0 or s2 < tol:           # collinear within measurement noise
+        return (0.0, False)
+    penalty = min(1.0, (s2 / s1) / _COND_FULL)
+    return (count * penalty, penalty >= 1.0)
+
+
 def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=200000, max_tilt_deg=None):
     """
     Find the rigid transform mapping project B's points into project A's frame
@@ -198,11 +282,17 @@ def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=20000
         return out
 
     best = None
-    bestInliers = min_overlap - 1
+    best_eff = float(min_overlap) - 1.0   # conditioning-weighted inlier score
+    best_count = 0
+    best_conditioned = False
     hypotheses = 0
 
     def _stop():
-        return hypotheses >= max_hypotheses or bestInliers >= good_enough
+        # Stop on the hypothesis budget, or once we hold a WELL-CONDITIONED match
+        # with enough inliers.  A near-collinear match never trips the early exit,
+        # so the search keeps hunting for out-of-line points (e.g. a second face)
+        # that constrain the rotation the line of control cannot.
+        return hypotheses >= max_hypotheses or (best_conditioned and best_count >= good_enough)
 
     for k in range(nB):
         for l in range(k + 1, nB):
@@ -230,8 +320,11 @@ def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=20000
                                 break
                             continue
                         matches = _count_inliers(B, A, R, t, tol)
-                        if len(matches) > bestInliers:
-                            bestInliers = len(matches)
+                        eff, conditioned = _match_quality(matches, A, tol)
+                        if eff > best_eff:
+                            best_eff = eff
+                            best_count = len(matches)
+                            best_conditioned = conditioned
                             best = (R, t, matches)
                         if _stop():
                             break
@@ -393,12 +486,17 @@ def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5
             if not res or res['inliers'] < min_overlap:
                 continue
 
-            # Extra safety for a minimal (exactly 3-point) match.
+            # Reject a near-collinear control set at ANY size: rotation about the
+            # line the points fall on is unconstrained, so the fit is ill-posed no
+            # matter how many points sit on that line.
+            ai = [projects[i]['points'][a] for (b, a) in res['matches']]
+            pa = [(p['x'], p['y'], p['z']) for p in ai]
+            if is_collinear_set(pa, tol):
+                continue
+
+            # Extra safety for a minimal (exactly 3-point) match: it must also
+            # align tightly, so a coincidental 3-point hit can't slip through.
             if res['inliers'] == 3:
-                ai = [projects[i]['points'][a] for (b, a) in res['matches']]
-                pa = [(p['x'], p['y'], p['z']) for p in ai]
-                if len(pa) >= 3 and _collinear(pa[0], pa[1], pa[2], tol):
-                    continue
                 if res['rmsd'] > rmsd_gate:
                     continue
 
