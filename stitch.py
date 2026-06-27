@@ -731,6 +731,168 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
 
 
 # ----------------------------------------------------------------------------
+# Manual stitching from an explicit parent-child map (photo-verified anchors).
+# ----------------------------------------------------------------------------
+
+def transform_from_correspondences(src, dst, tol):
+    """
+    Best transform mapping src -> dst from KNOWN (operator-verified) point
+    correspondences.
+      3+ non-collinear : full rigid transform (Horn).
+      exactly 2, or collinear : pure yaw about the shared vertical, from the
+                                first two points (gravity-leveled assumption).
+    src, dst: equal-length lists of (x,y,z).  Returns (R, t, mode) or
+    (None, None, reason) when it can't be solved.
+    """
+    n = len(src)
+    if n < 2:
+        return None, None, 'need >= 2 anchors, have {}'.format(n)
+    if n >= 3 and not is_collinear_set(dst, tol):
+        R, t = rigid_transform(src, dst)
+        return R, t, '{}-pt rigid'.format(n)
+    # 2 points (or collinear): a pure yaw about Z fixed by the first two.
+    s0, s1, d0, d1 = src[0], src[1], dst[0], dst[1]
+    if math.hypot(s1[0] - s0[0], s1[1] - s0[1]) < tol or \
+       math.hypot(d1[0] - d0[0], d1[1] - d0[1]) < tol:
+        return None, None, 'anchor baseline is vertical -- yaw undefined'
+    theta = (math.atan2(d1[1] - d0[1], d1[0] - d0[0]) -
+             math.atan2(s1[1] - s0[1], s1[0] - s0[0]))
+    R = _yaw_matrix(theta)
+    Rs0 = _matvec(R, s0)
+    t = (d0[0] - Rs0[0], d0[1] - Rs0[1], d0[2] - Rs0[2])
+    return R, t, ('2-pt yaw' if n == 2 else '{}-pt yaw (collinear)'.format(n))
+
+
+def _validate_map_edges(edges, root_idx, n):
+    """
+    Check the parent-child edges form a valid tree rooted at root_idx: each child
+    has exactly one parent, no cycles, and every child has a path back to the
+    root.  Returns (clean_edges, errors): clean_edges drops duplicate-child edges
+    (first parent wins) so a partial stitch can still proceed.
+    """
+    errors = []          # list of (kind, child_idx) -- formatted (with tags) by caller
+    parent_of = {}
+    clean = []
+    for (c, par, anchors) in edges:
+        if c == root_idx:
+            errors.append(('root_as_child', c))
+            continue
+        if c in parent_of:
+            errors.append(('multi_parent', c))
+            continue
+        parent_of[c] = par
+        clean.append((c, par, anchors))
+
+    # Walk each child up the parent chain: must reach root, must not loop.
+    for c in list(parent_of):
+        seen = set()
+        cur = c
+        cycled = False
+        reached_root = False
+        while cur in parent_of:
+            if cur in seen:
+                errors.append(('cycle', c))
+                cycled = True
+                break
+            seen.add(cur)
+            cur = parent_of[cur]
+            if cur == root_idx:
+                reached_root = True
+                break
+        else:
+            reached_root = (cur == root_idx)
+        if not cycled and not reached_root:
+            errors.append(('no_path', c))
+    return clean, errors
+
+
+def stitch_from_map(projects, root_idx, edges, tol):
+    """
+    Stitch using an explicit parent-child map instead of auto-matching.
+
+    root_idx : index of the root project (placed at identity).
+    edges    : list of (child_idx, parent_idx, [(child_num, parent_num), ...])
+               where the numbers are point 'num' labels the operator matched by
+               eye.  The transform for each edge is computed directly from those
+               correspondences (no search), then composed down the tree.
+
+    Returns the same shape as stitch_projects (plus 'map_edges' with per-edge fit
+    quality so weak links are obvious).  Projects not reachable from the root are
+    'unmatched'.
+    """
+    # NOTE: no within-project dedup here -- the map references points by number,
+    # and an "accidental duplicate" might be exactly the anchor the operator
+    # chose.  Duplicate shots still collapse in the caller's final dedupe of the
+    # output cloud; we just keep every point available for anchor lookup.
+    within_dups = []
+    n = len(projects)
+
+    # Structural guards: one parent per child, no cycles, path to root.
+    edges, structure_errors = _validate_map_edges(edges, root_idx, n)
+
+    by_num = [{str(p['num']): p for p in proj['points']} for proj in projects]
+
+    map_edges = []      # per-edge report info
+    child_xform = {}    # child_idx -> (parent_idx, R, t)
+    for (c, par, anchors) in edges:
+        info = {'child': c, 'parent': par, 'n': 0, 'missing': [],
+                'mode': None, 'rmsd': None, 'error': None}
+        src, dst = [], []
+        for (cn, pn) in anchors:
+            cp = by_num[c].get(str(cn))
+            pp = by_num[par].get(str(pn))
+            if cp is None or pp is None:
+                info['missing'].append((cn, pn))
+                continue
+            src.append((cp['x'], cp['y'], cp['z']))
+            dst.append((pp['x'], pp['y'], pp['z']))
+        info['n'] = len(src)
+        R, t, mode = transform_from_correspondences(src, dst, tol)
+        if R is None:
+            info['error'] = mode
+        else:
+            info['mode'] = mode
+            info['rmsd'] = rmsd(src, dst, R, t)
+            child_xform[c] = (par, R, t)
+        map_edges.append(info)
+
+    # Compose transforms down the tree from the root.
+    transforms = [None] * n
+    if 0 <= root_idx < n:
+        transforms[root_idx] = _IDENTITY
+    progress = True
+    while progress:
+        progress = False
+        for c, (par, R, t) in child_xform.items():
+            if transforms[c] is None and transforms[par] is not None:
+                Rp, tp = transforms[par]
+                transforms[c] = compose(Rp, tp, R, t)
+                progress = True
+
+    unmatched = [i for i in range(n) if transforms[i] is None]
+
+    global_points = []
+    for pi, proj in enumerate(projects):
+        T = transforms[pi]
+        if T is None:
+            continue
+        R, t = T
+        for p in proj['points']:
+            gx = apply_transform(R, t, (p['x'], p['y'], p['z']))
+            global_points.append({
+                'num': p['num'], 'x': gx[0], 'y': gx[1], 'z': gx[2],
+                'meta': p['meta'], 'project': proj.get('name', str(pi)), 'pindex': pi,
+            })
+
+    return {'root': root_idx, 'transforms': transforms, 'unmatched': unmatched,
+            'global_points': global_points, 'map_edges': map_edges,
+            'structure_errors': structure_errors,
+            'within_dups': within_dups, 'projects': projects,
+            'edges': {}, 'used_edges': [], 'two_point_edges': [],
+            'components': connected_components(n, []), 'connected': len(unmatched) == 0}
+
+
+# ----------------------------------------------------------------------------
 # Per-project label tags derived from the folder name (e.g. "2026-06-25 12-10-22").
 # ----------------------------------------------------------------------------
 

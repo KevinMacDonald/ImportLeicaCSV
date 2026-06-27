@@ -501,6 +501,69 @@ def loadLeicaProjects(parentFolder, includeFolders=None):
     return (projects, skipped)
 
 
+# Name of the optional manual parent-child map placed in the parent folder.
+_PARENT_CHILD_MAP_NAME = 'parent-child-map.txt'
+
+
+def parseParentChildMap(path):
+    """
+    Parse the optional manual parent-child map.  Format ('//' starts a comment):
+
+        R <root-tag>
+        PC <child-tag> --> <parent-tag>   (the 'PC' prefix is optional)
+        A <child-point> <parent-point>    (one per shared anchor; attaches to the
+                                           most recent parent-child line)
+
+    Tags are the project MM-SS tags.  Returns (spec, errors) where
+    spec = {'root': tag, 'edges': [{'child','parent','anchors':[(cNum,pNum)...]}]}.
+    """
+    root = None
+    edges = []
+    errors = []
+    cur = None
+    try:
+        with open(path) as f:
+            rawLines = f.readlines()
+    except Exception:
+        return None, ['Could not read {}'.format(os.path.basename(path))]
+
+    for i, raw in enumerate(rawLines, 1):
+        line = raw.split('//', 1)[0].strip()      # drop comments + surrounding space
+        if not line:
+            continue
+        parts = line.split()
+        head = parts[0].upper()
+        if head == 'R':
+            if len(parts) >= 2:
+                root = parts[1]
+            else:
+                errors.append('line {}: "R" needs a project tag'.format(i))
+            cur = None
+        elif head == 'A':
+            if cur is None:
+                errors.append('line {}: anchor "A" before any parent-child line'.format(i))
+            elif len(parts) >= 3:
+                cur['anchors'].append((parts[1], parts[2]))
+            else:
+                errors.append('line {}: "A" needs <child point> <parent point>'.format(i))
+        elif '-->' in line:                        # parent-child ('PC' optional)
+            body = line[len(parts[0]):].strip() if head == 'PC' else line
+            lhs, _, rhs = body.partition('-->')
+            child, parent = lhs.strip(), rhs.strip()
+            if child and parent:
+                cur = {'child': child, 'parent': parent, 'anchors': []}
+                edges.append(cur)
+            else:
+                errors.append('line {}: malformed parent-child line: {}'.format(i, line))
+                cur = None
+        else:
+            errors.append('line {}: unrecognized line: {}'.format(i, line))
+
+    if root is None:
+        errors.append('no root line ("R <tag>") found')
+    return {'root': root, 'edges': edges}, errors
+
+
 # Build the merged/labelled point list from the stitch + dedupe results.
 # Each merged point's 'num' is its label ("<MM-SS>_<n>"); meta carries provenance.
 def buildMergedPoints(merged, tags, tagColors=None):
@@ -585,24 +648,52 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         _ui.messageBox("No project folders with Leica CSVs found under:\n{}".format(parentFolder))
         return
 
+    folderNames = [p['name'] for p in projects]
+    tags = stitch.assign_unique_tags(folderNames, 'MMSS')
+
     progressDialog = _ui.createProgressDialog()
     progressDialog.show('Stitching Leica Projects',
-                        'Matching {} projects by shared points...'.format(len(projects)),
+                        'Matching {} projects...'.format(len(projects)),
                         0, len(projects), 0)
 
     # Triple filter comes from the dialog's anchor-spacing field (cm); 0/None = off.
     tripleSep = tripleSepCm if (tripleSepCm and tripleSepCm > 0) else None
     # Anchor-only matching: use each project's first N points; 0/None = all.
     anchorN = anchorCount if (anchorCount and anchorCount > 0) else None
-    result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
-                                    min_baseline=_STITCH_MIN_ANCHOR_SEP_CM,
-                                    min_triple_sep=tripleSep, anchor_count=anchorN)
+
+    # A manual parent-child map in the parent folder overrides auto-matching:
+    # the operator-verified anchor correspondences are far more reliable.
+    mapPath = os.path.join(parentFolder, _PARENT_CHILD_MAP_NAME)
+    mapMode = os.path.isfile(mapPath)
+    mapErrors = []
+    if mapMode:
+        spec, mapErrors = parseParentChildMap(mapPath)
+        tagToIdx = {}
+        for i, name in enumerate(folderNames):
+            tagToIdx.setdefault(tags[name], i)
+        rootIdx = tagToIdx.get(spec['root']) if spec else None
+        edgeTuples = []
+        if spec:
+            for e in spec['edges']:
+                ci = tagToIdx.get(e['child'])
+                pi = tagToIdx.get(e['parent'])
+                if ci is None:
+                    mapErrors.append('child "{}" not found/included'.format(e['child']))
+                elif pi is None:
+                    mapErrors.append('parent "{}" not found/included'.format(e['parent']))
+                else:
+                    edgeTuples.append((ci, pi, e['anchors']))
+        if rootIdx is None:
+            mapErrors.append('root "{}" not found/included'.format(spec['root'] if spec else '?'))
+        result = stitch.stitch_from_map(projects, rootIdx if rootIdx is not None else -1,
+                                        edgeTuples, tolCm)
+    else:
+        result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
+                                        min_baseline=_STITCH_MIN_ANCHOR_SEP_CM,
+                                        min_triple_sep=tripleSep, anchor_count=anchorN)
     merged = stitch.dedupe(result['global_points'], tolCm)
 
     progressDialog.hide()
-
-    folderNames = [p['name'] for p in projects]
-    tags = stitch.assign_unique_tags(folderNames, 'MMSS')
     # Stable colour per project, in capture (folder) order, so each project's
     # labels are drawn in a distinct colour.
     tagColors = {tags[f]: leica.project_label_color(i) for i, f in enumerate(folderNames)}
@@ -624,11 +715,14 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
     # results dialog so either is self-describing.
     paramLines = []
     paramLines.append("=== Run parameters ===")
+    paramLines.append("   Mode:               {}".format(
+        "parent-child map (manual anchors)" if mapMode else "auto-match"))
     paramLines.append("   Match tolerance:    {:.2f} cm".format(tolCm))
-    paramLines.append("   Max anchor points:  {}".format(
-        "{} (match on first {} pts/project)".format(anchorN, anchorN) if anchorN else "all points"))
-    paramLines.append("   Min anchor spacing: {}".format(
-        "{:.2f} m (triple filter on)".format(tripleSep / 100.0) if tripleSep else "off"))
+    if not mapMode:
+        paramLines.append("   Anchors within first: {}".format(
+            "{} pts/project".format(anchorN) if anchorN else "all points"))
+        paramLines.append("   Min anchor spacing: {}".format(
+            "{:.2f} m (triple filter on)".format(tripleSep / 100.0) if tripleSep else "off"))
     paramLines.append("   Show labels:        {}".format(bool(showLabels)))
     paramLines.append("   Lowest pt at origin: {}".format(bool(normalize)))
     paramLines.append("   Projects included ({}):".format(len(projects)))
@@ -636,14 +730,48 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         paramLines.append("      - {}".format(os.path.basename(p['name'])))
     paramLines.append("")
 
+    # Parent-child map link quality (so weak/failed links are obvious).
+    mapLines = []
+    if mapMode:
+        mapLines.append("=== Parent-child map links (child --> parent) ===")
+        for info in result.get('map_edges', []):
+            ctag = stitch.project_tag(folderNames[info['child']], 'MMSS')
+            ptag = stitch.project_tag(folderNames[info['parent']], 'MMSS')
+            if info['error']:
+                mapLines.append("   {} --> {}: FAILED -- {}".format(ctag, ptag, info['error']))
+            else:
+                warn = "   <-- WEAK: 2 anchors only (unverified)" if info['n'] <= 2 else ""
+                mapLines.append("   {} --> {}: {} anchor(s), {}, fit {:.2f} cm{}".format(
+                    ctag, ptag, info['n'], info['mode'], info.get('rmsd') or 0.0, warn))
+            for (cn, pn) in info.get('missing', []):
+                mapLines.append("        ! anchor {} --> {}: point number not found".format(cn, pn))
+
+        # Structural problems (cycles, multiple parents, no path to root).
+        def _structMsg(kind, idx):
+            t = stitch.project_tag(folderNames[idx], 'MMSS') if 0 <= idx < len(folderNames) else '?'
+            return {
+                'root_as_child': 'root "{}" is also listed as a child -- line ignored'.format(t),
+                'multi_parent':  'project "{}" is given more than one parent -- keeping the first'.format(t),
+                'cycle':         'CIRCULAR parent-child reference involving "{}"'.format(t),
+                'no_path':       'project "{}" has no parent-child path back to the root'.format(t),
+            }.get(kind, '{} ({})'.format(kind, t))
+        structMsgs = [_structMsg(k, i) for (k, i) in result.get('structure_errors', [])]
+        allWarn = structMsgs + mapErrors
+        if allWarn:
+            mapLines.append("")
+            mapLines.append("Map warnings:")
+            for e in allWarn:
+                mapLines.append("   - " + e)
+        mapLines.append("")
+
     # Write the human-readable match report next to the CSV.
     outReport = os.path.join(parentFolder, 'stitched_report.txt')
     reportWritten = True
     try:
         reportText = stitch.build_match_report(projects, tags, merged, result['unmatched'],
-                                               result['two_point_edges'],
+                                               result.get('two_point_edges'),
                                                within_dups=result.get('within_dups'))
-        reportText = "\n".join(paramLines) + "\n" + reportText
+        reportText = "\n".join(paramLines + mapLines) + "\n" + reportText
         with open(outReport, 'w') as rf:
             rf.write(reportText)
     except Exception:
@@ -678,7 +806,7 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         _app.activeViewport.refresh()
 
     # Build the results dialog text, leading with the same run parameters.
-    lines = list(paramLines)
+    lines = list(paramLines + mapLines)
 
     rawMeasured = sum(len(p['points']) for p in projects)
     dupCount = sum(len(d) for d in result.get('within_dups', []))
@@ -686,7 +814,9 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         len(projects) - len(result['unmatched']), len(projects), theSketch.name))
     lines.append("Merged to {} unique point(s) from {} measured point(s).".format(
         len(merged), rawMeasured))
-    lines.append("Root project: {}".format(stitch.project_tag(folderNames[result['root']], 'MMSS')))
+    rootIdxR = result.get('root', -1)
+    if 0 <= rootIdxR < len(folderNames):
+        lines.append("Root project: {}".format(stitch.project_tag(folderNames[rootIdxR], 'MMSS')))
 
     if dupCount > 0:
         lines.append("Removed {} duplicate shot(s) within projects before matching "
@@ -785,7 +915,7 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             # Match only on each project's first N points (the captured anchors).
             # 0 = match on all points.
             inputs.addIntegerSpinnerCommandInput(
-                _STITCH_INPUT_ANCHOR_COUNT, 'Max Anchor Points (0 = all)',
+                _STITCH_INPUT_ANCHOR_COUNT, 'Anchors only within first (0 = all)',
                 0, 1000, 1, _STITCH_ANCHOR_COUNT_DEFAULT)
 
             # Optional anchor-spacing / "triple" filter.  0 = off.  When > 0, no

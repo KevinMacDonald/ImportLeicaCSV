@@ -118,6 +118,39 @@ check(len(edges_good) == 1, 'good overlap must yield an edge, got {}'.format(edg
 
 
 # ---------------------------------------------------------------------------
+# Parent-child map: explicit-correspondence stitch + structural guards.
+# ---------------------------------------------------------------------------
+
+# Child B is yaw 30 deg + translation from parent A; share 2 known anchors.
+RmapT = [[stitch._yaw_matrix(math.radians(30.0))[c][r] for c in range(3)] for r in range(3)]
+tmap = (300.0, -200.0, 10.0)
+def _into_child(a):
+    d = (a[0] - tmap[0], a[1] - tmap[1], a[2] - tmap[2])
+    return stitch._matvec(RmapT, d)
+parentPts = [(0, 0, 0), (400, 0, 50), (200, 300, 80)]
+A_proj = {'name': 'A', 'points': pdicts(parentPts)}
+B_proj = {'name': 'B', 'points': pdicts([_into_child(p) for p in parentPts])}
+
+res = stitch.stitch_from_map([A_proj, B_proj], 0, [(1, 0, [(1, 1), (2, 2)])], TOL)
+check(res['transforms'][1] is not None, 'map: child must be placed')
+check(res['map_edges'][0]['mode'] == '2-pt yaw',
+      'map: 2 anchors -> yaw, got {}'.format(res['map_edges'][0]['mode']))
+check(res['map_edges'][0]['rmsd'] < 0.01, 'map: exact 2-pt fit expected')
+Rb, tb = res['transforms'][1]
+b1 = B_proj['points'][0]
+g = stitch.apply_transform(Rb, tb, (b1['x'], b1['y'], b1['z']))
+check(math.dist(g, parentPts[0]) < 0.01, 'map: child anchor must map onto parent anchor')
+
+# Structural guards return (kind, idx) tuples.
+def _kinds(edges, root, n):
+    return [k for (k, _i) in stitch._validate_map_edges(edges, root, n)[1]]
+check('root_as_child' in _kinds([(1, 0, []), (0, 1, [])], 0, 2), 'map: root-as-child must be flagged')
+check('cycle' in _kinds([(1, 2, []), (2, 1, [])], 0, 3), 'map: cycle must be flagged')
+check('no_path' in _kinds([(1, 2, [])], 0, 3), 'map: missing path to root must be flagged')
+check('multi_parent' in _kinds([(1, 0, []), (1, 2, [])], 0, 3), 'map: two parents must be flagged')
+
+
+# ---------------------------------------------------------------------------
 if failures:
     print('FAIL:')
     for f in failures:
