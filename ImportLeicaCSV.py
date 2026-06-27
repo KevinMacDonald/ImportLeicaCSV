@@ -33,6 +33,7 @@ _STITCH_CMD_ID = 'leica_stitch_projects_id'
 _STITCH_INPUT_TOLERANCE = 'stitchToleranceInputId'
 _STITCH_INPUT_SHOW_LABELS = 'stitchShowLabelsInputId'
 _STITCH_INPUT_NORMALIZE = 'stitchNormalizeInputId'
+_STITCH_INPUT_TRIPLE_SEP = 'stitchTripleSepInputId'
 
 # Default point-match tolerance (cm).  Overlap count is handled automatically.
 _STITCH_DEFAULT_TOLERANCE_CM = 3.0
@@ -515,17 +516,17 @@ _STITCH_MIN_OVERLAP = 3
 # anchors farther apart.
 _STITCH_MIN_ANCHOR_SEP_CM = 150.0
 
-# Optional "full triple" filter: when set (cm), no two of the three points used
-# to seed a match may be closer than this -- a harder prune that forces
-# well-spread, better-conditioned triples and is noticeably faster.  Leave None
-# to keep the safer seed-pair-only filter above.  Enable it (e.g. 150.0) once you
-# reliably capture 3+ shared anchors spread well apart per overlap; it will drop
-# overlaps whose only shared points are clustered (e.g. all on one wall).
+# Default for the dialog's "Min Anchor Spacing" field (cm).  When that field is
+# > 0, the "full triple" filter is on: no two of the three points used to seed a
+# match may be closer than it -- a harder prune that forces well-spread,
+# better-conditioned triples and is noticeably faster, but drops overlaps whose
+# only shared points are clustered (e.g. all on one wall).  None/0 seeds the
+# field as off (the safer seed-pair-only filter above still applies).
 _STITCH_TRIPLE_MIN_SEP_CM = None
 
 
 # Main stitch routine: load projects, register, de-dupe, write CSV, import.
-def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True):
+def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True, tripleSepCm=None):
     global _labelGroups
 
     (projects, skipped) = loadLeicaProjects(parentFolder)
@@ -539,9 +540,11 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
                         'Matching {} projects by shared points...'.format(len(projects)),
                         0, len(projects), 0)
 
+    # Triple filter comes from the dialog's anchor-spacing field (cm); 0/None = off.
+    tripleSep = tripleSepCm if (tripleSepCm and tripleSepCm > 0) else None
     result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
                                     min_baseline=_STITCH_MIN_ANCHOR_SEP_CM,
-                                    min_triple_sep=_STITCH_TRIPLE_MIN_SEP_CM)
+                                    min_triple_sep=tripleSep)
     merged = stitch.dedupe(result['global_points'], tolCm)
 
     progressDialog.hide()
@@ -695,6 +698,14 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 _STITCH_INPUT_TOLERANCE, 'Match Tolerance', 'cm',
                 adsk.core.ValueInput.createByReal(_STITCH_DEFAULT_TOLERANCE_CM))
 
+            # Optional anchor-spacing / "triple" filter.  0 = off (safe default).
+            # When > 0, no two of the three points used to seed a match may be
+            # closer than this -- faster, and forces well-spread anchors.
+            tripleDefault = _STITCH_TRIPLE_MIN_SEP_CM if _STITCH_TRIPLE_MIN_SEP_CM else 0.0
+            inputs.addValueInput(
+                _STITCH_INPUT_TRIPLE_SEP, 'Min Anchor Spacing (0 = off)', 'cm',
+                adsk.core.ValueInput.createByReal(tripleDefault))
+
             inputs.addBoolValueInput(_STITCH_INPUT_SHOW_LABELS, 'Show Point Number Labels', True, '', True)
 
             inputs.addBoolValueInput(_STITCH_INPUT_NORMALIZE, 'Lowest Point At Origin (Z >= 0)', True, '', True)
@@ -728,13 +739,15 @@ class StitchCommandExecuteHandler(adsk.core.CommandEventHandler):
             tolCm = inputs.itemById(_STITCH_INPUT_TOLERANCE).value     # internal unit is cm
             showLabels = inputs.itemById(_STITCH_INPUT_SHOW_LABELS).value
             normalize = inputs.itemById(_STITCH_INPUT_NORMALIZE).value
+            tripleSepCm = inputs.itemById(_STITCH_INPUT_TRIPLE_SEP).value   # cm; 0 = off
 
             folderDialog = _ui.createFolderDialog()
             folderDialog.title = 'Select parent folder containing Leica project subfolders'
             if folderDialog.showDialog() != adsk.core.DialogResults.DialogOK:
                 return
 
-            stitchLeicaProjects(design, folderDialog.folder, tolCm, showLabels, normalize)
+            stitchLeicaProjects(design, folderDialog.folder, tolCm, showLabels, normalize,
+                                tripleSepCm=tripleSepCm)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
