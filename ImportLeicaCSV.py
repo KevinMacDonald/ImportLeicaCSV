@@ -33,16 +33,7 @@ _STITCH_CMD_ID = 'leica_stitch_projects_id'
 _STITCH_INPUT_TOLERANCE = 'stitchToleranceInputId'
 _STITCH_INPUT_SHOW_LABELS = 'stitchShowLabelsInputId'
 _STITCH_INPUT_NORMALIZE = 'stitchNormalizeInputId'
-_STITCH_INPUT_TRIPLE_SEP = 'stitchTripleSepInputId'
-_STITCH_INPUT_ANCHOR_COUNT = 'stitchAnchorCountInputId'
 _STITCH_INPUT_ALL = 'stitchAllProjectsInputId'
-
-# Match only on each project's first N points (the deliberately-captured shared
-# anchors).  0 = off (match on all points).  Default on at 5: with anchors first,
-# this removes the dense scan body from matching -- far fewer false matches and
-# near-instant -- and a project whose anchors don't match is simply orphaned and
-# noted in the report.
-_STITCH_ANCHOR_COUNT_DEFAULT = 5
 
 def _stitch_proj_input_id(i):
     """Command-input id for the i-th project's include checkbox."""
@@ -612,34 +603,10 @@ def writeMergedCSV(path, mergedPoints):
             ])
 
 
-# Geometric floor: a 3D rigid transform needs >= 3 non-collinear shared points.
-# The stitcher prefers 4+ automatically (max-overlap spanning tree) and settles
-# for a well-conditioned 3.
-_STITCH_MIN_OVERLAP = 3
-
-# Minimum separation (cm) between two points for the stitcher to seed a match
-# hypothesis from them.  Anchor points shared between projects are placed well
-# apart (at least ~1.5-2 m), so a closer pair can't be two distinct anchors.
-# Skipping close pairs prunes the dense rapid-fire shots that otherwise slow the
-# search, without dropping any genuine match (inlier counting still uses every
-# point).  Keep below the smallest real anchor separation; raise it as you space
-# anchors farther apart.
-_STITCH_MIN_ANCHOR_SEP_CM = 150.0
-
-# Default for the dialog's "Min Anchor Spacing" field (cm).  When that field is
-# > 0, the "full triple" filter is on: no two of the three points used to seed a
-# match may be closer than it -- a harder prune that forces well-spread,
-# better-conditioned triples and is noticeably faster, but drops overlaps whose
-# only shared points are clustered (e.g. all on one wall).  0 seeds the field as
-# off (the safer seed-pair-only filter above still applies).
-# 200 cm = 2.0 m: the operator never intentionally captures anchor points closer
-# than ~2 m, so anything closer can't be two distinct anchors.
-_STITCH_TRIPLE_MIN_SEP_CM = 200.0
-
-
-# Main stitch routine: load projects, register, de-dupe, write CSV, import.
-def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True, tripleSepCm=None,
-                        includeFolders=None, anchorCount=None):
+# Main stitch routine: load projects, place via the parent-child map, de-dupe,
+# write CSV, import.
+def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
+                        includeFolders=None):
     global _labelGroups
 
     (projects, skipped) = loadLeicaProjects(parentFolder, includeFolders=includeFolders)
@@ -656,16 +623,21 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
                         'Matching {} projects...'.format(len(projects)),
                         0, len(projects), 0)
 
-    # Triple filter comes from the dialog's anchor-spacing field (cm); 0/None = off.
-    tripleSep = tripleSepCm if (tripleSepCm and tripleSepCm > 0) else None
-    # Anchor-only matching: use each project's first N points; 0/None = all.
-    anchorN = anchorCount if (anchorCount and anchorCount > 0) else None
-
-    # A manual parent-child map in the parent folder overrides auto-matching:
-    # the operator-verified anchor correspondences are far more reliable.
+    # Project alignment comes from the manual parent-child map (operator-verified
+    # anchors).  A single project needs no map -- it is its own root.
     mapPath = os.path.join(parentFolder, _PARENT_CHILD_MAP_NAME)
     mapMode = os.path.isfile(mapPath)
     mapErrors = []
+
+    if not mapMode and len(projects) > 1:
+        progressDialog.hide()
+        _ui.messageBox(
+            "No '{}' found in:\n{}\n\nStitching multiple projects needs a parent-child "
+            "map (a root, 'PC child --> parent' links, and 'A childPoint parentPoint' "
+            "anchors). Add one, or include just a single project.".format(
+                _PARENT_CHILD_MAP_NAME, parentFolder))
+        return
+
     if mapMode:
         spec, mapErrors = parseParentChildMap(mapPath)
         tagToIdx = {}
@@ -688,9 +660,8 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         result = stitch.stitch_from_map(projects, rootIdx if rootIdx is not None else -1,
                                         edgeTuples, tolCm)
     else:
-        result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
-                                        min_baseline=_STITCH_MIN_ANCHOR_SEP_CM,
-                                        min_triple_sep=tripleSep, anchor_count=anchorN)
+        # Single project: it is the root, nothing to align.
+        result = stitch.stitch_from_map(projects, 0, [], tolCm)
     merged = stitch.dedupe(result['global_points'], tolCm)
 
     progressDialog.hide()
@@ -716,13 +687,8 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
     paramLines = []
     paramLines.append("=== Run parameters ===")
     paramLines.append("   Mode:               {}".format(
-        "parent-child map (manual anchors)" if mapMode else "auto-match"))
-    paramLines.append("   Match tolerance:    {:.2f} cm".format(tolCm))
-    if not mapMode:
-        paramLines.append("   Anchors within first: {}".format(
-            "{} pts/project".format(anchorN) if anchorN else "all points"))
-        paramLines.append("   Min anchor spacing: {}".format(
-            "{:.2f} m (triple filter on)".format(tripleSep / 100.0) if tripleSep else "off"))
+        "parent-child map (manual anchors)" if mapMode else "single project (root)"))
+    paramLines.append("   Match tolerance:    {:.2f} cm  (dedupe double captures / merge shared points)".format(tolCm))
     paramLines.append("   Show labels:        {}".format(bool(showLabels)))
     paramLines.append("   Lowest pt at origin: {}".format(bool(normalize)))
     paramLines.append("   Projects included ({}):".format(len(projects)))
@@ -908,25 +874,13 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             _stitchParentFolder = folderDialog.folder
             _stitchProjectFolders = scanProjectFolders(_stitchParentFolder)
 
+            # Match tolerance: points within this distance are treated as the same
+            # point -- it collapses accidental double captures within a project and
+            # merges the shared anchor points across projects.  (Project alignment
+            # itself comes from the parent-child map.)
             inputs.addValueInput(
                 _STITCH_INPUT_TOLERANCE, 'Match Tolerance', 'cm',
                 adsk.core.ValueInput.createByReal(_STITCH_DEFAULT_TOLERANCE_CM))
-
-            # Match only on each project's first N points (the captured anchors).
-            # 0 = match on all points.
-            inputs.addIntegerSpinnerCommandInput(
-                _STITCH_INPUT_ANCHOR_COUNT, 'Anchors only within first (0 = all)',
-                0, 1000, 1, _STITCH_ANCHOR_COUNT_DEFAULT)
-
-            # Optional anchor-spacing / "triple" filter.  0 = off.  When > 0, no
-            # two of the three points used to seed a match may be closer than this
-            # -- faster, and forces well-spread anchors.  Displayed in metres so it
-            # lines up with the point XYZ data (the value is internal cm either
-            # way; createByReal takes internal cm, so 200 cm shows as "2 m").
-            tripleDefault = _STITCH_TRIPLE_MIN_SEP_CM if _STITCH_TRIPLE_MIN_SEP_CM else 0.0
-            inputs.addValueInput(
-                _STITCH_INPUT_TRIPLE_SEP, 'Min Anchor Spacing (0 = off)', 'm',
-                adsk.core.ValueInput.createByReal(tripleDefault))
 
             inputs.addBoolValueInput(_STITCH_INPUT_SHOW_LABELS, 'Show Point Number Labels', True, '', True)
 
@@ -1002,8 +956,6 @@ class StitchCommandExecuteHandler(adsk.core.CommandEventHandler):
             tolCm = inputs.itemById(_STITCH_INPUT_TOLERANCE).value     # internal unit is cm
             showLabels = inputs.itemById(_STITCH_INPUT_SHOW_LABELS).value
             normalize = inputs.itemById(_STITCH_INPUT_NORMALIZE).value
-            tripleSepCm = inputs.itemById(_STITCH_INPUT_TRIPLE_SEP).value   # cm; 0 = off
-            anchorCount = inputs.itemById(_STITCH_INPUT_ANCHOR_COUNT).value  # 0 = all
 
             # Only the checked projects.
             selected = []
@@ -1016,8 +968,7 @@ class StitchCommandExecuteHandler(adsk.core.CommandEventHandler):
                 return
 
             stitchLeicaProjects(design, _stitchParentFolder, tolCm, showLabels, normalize,
-                                tripleSepCm=tripleSepCm, includeFolders=selected,
-                                anchorCount=anchorCount)
+                                includeFolders=selected)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
