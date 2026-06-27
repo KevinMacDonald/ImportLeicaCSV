@@ -247,7 +247,7 @@ def _match_quality(matches, A, tol):
 
 
 def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=200000,
-             max_tilt_deg=None, min_baseline=None):
+             max_tilt_deg=None, min_baseline=None, min_triple_sep=None):
     """
     Find the rigid transform mapping project B's points into project A's frame
     by auto-matching shared points (no labels).  Returns a dict:
@@ -258,6 +258,16 @@ def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=20000
     Stops early once an alignment with >= good_enough inliers is found (true
     neighbours are found quickly); non-neighbours fall through cheaply because
     few distance-consistent triples exist by coincidence.
+
+    min_baseline:    if set, a hypothesis is only seeded from a point PAIR at
+                     least this far apart (cm).
+    min_triple_sep:  if set, NO two of the three points used to define a
+                     hypothesis may be closer than this (the full "triple"
+                     filter -- it also implies the seeding pair).  Use when the
+                     caller guarantees shared anchors are well separated; it
+                     prunes harder and forces well-spread (better-conditioned)
+                     triples, but will drop overlaps whose only shared points are
+                     clustered.
     """
     A = [(p['x'], p['y'], p['z']) for p in ptsA]
     B = [(p['x'], p['y'], p['z']) for p in ptsB]
@@ -295,16 +305,19 @@ def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=20000
         # that constrain the rotation the line of control cannot.
         return hypotheses >= max_hypotheses or (best_conditioned and best_count >= good_enough)
 
+    # The seeding pair must clear both gates (min_triple_sep implies the pair).
+    seed_min = max(x for x in (min_baseline, min_triple_sep, 0.0) if x is not None)
+
     for k in range(nB):
         for l in range(k + 1, nB):
             dB = _dist(B[k], B[l])
             # Only seed a hypothesis from a well-separated pair.  When the caller
-            # guarantees anchor points sit at least min_baseline apart, a closer
-            # pair can't be two distinct anchors -- skipping it prunes the dense
+            # guarantees anchor points sit at least this far apart, a closer pair
+            # can't be two distinct anchors -- skipping it prunes the dense
             # rapid-fire shots that otherwise explode the search and gives a
             # better-conditioned baseline.  Inlier counting still matches every
             # point, so nearby true points are never lost.
-            if min_baseline is not None and dB < min_baseline:
+            if dB < seed_min:
                 continue
             for (i, j) in a_pairs_near(dB):
                 if abs(Ad[i][j] - dB) > tol:
@@ -315,6 +328,10 @@ def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=20000
                         continue
                     dkm = _dist(B[k], B[m])
                     dlm = _dist(B[l], B[m])
+                    # Full "triple" filter: the third point must also be well
+                    # separated from both seed points, so all three are spread.
+                    if min_triple_sep is not None and (dkm < min_triple_sep or dlm < min_triple_sep):
+                        continue
                     for n in range(nA):
                         if n == i or n == j:
                             continue
@@ -473,7 +490,8 @@ def connected_components(n, edges):
         comps.setdefault(find(i), []).append(i)
     return list(comps.values())
 
-def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5.0, min_baseline=None):
+def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5.0,
+                    min_baseline=None, min_triple_sep=None):
     """
     For every pair of projects, register them and record the overlap.
     Returns edges: dict (i,j)->{'inliers','R','t','rmsd'} mapping j into i's frame.
@@ -491,7 +509,8 @@ def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5
     for i in range(n):
         for j in range(i + 1, n):
             res = register(projects[j]['points'], projects[i]['points'], tol, min_overlap,
-                           max_tilt_deg=max_tilt_deg, min_baseline=min_baseline)
+                           max_tilt_deg=max_tilt_deg, min_baseline=min_baseline,
+                           min_triple_sep=min_triple_sep)
             if not res or res['inliers'] < min_overlap:
                 continue
 
@@ -573,7 +592,8 @@ def _global_transforms(n, edges, root=0):
     connected = len(visited) == n
     return transforms, used_edges, connected
 
-def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0, min_baseline=None):
+def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0,
+                    min_baseline=None, min_triple_sep=None):
     """
     Stitch all projects into one frame.
 
@@ -594,7 +614,7 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
     """
     n = len(projects)
     edges = build_adjacency(projects, tol, min_overlap, max_tilt_deg=max_tilt_deg,
-                            min_baseline=min_baseline)
+                            min_baseline=min_baseline, min_triple_sep=min_triple_sep)
 
     if root is None:
         comps = connected_components(n, edges)

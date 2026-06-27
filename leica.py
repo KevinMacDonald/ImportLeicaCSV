@@ -171,8 +171,9 @@ def _autoLabelHeight(coords):
                      (max(ys) - min(ys)) ** 2 +
                      (max(zs) - min(zs)) ** 2)
 
-    # ~1.5% of the bounding diagonal, with a sane floor for tiny / single-point sets.
-    return max(diag * 0.015, 1.0)
+    # ~0.5% of the bounding diagonal, with a sane floor for tiny / single-point
+    # sets.  (Both were ~3x larger; reduced to roughly a third for less clutter.)
+    return max(diag * 0.005, 0.34)
 
 
 def createSketchEntities(sketch, points, progressDialog=None):
@@ -212,11 +213,31 @@ def createSketchEntities(sketch, points, progressDialog=None):
     return (created, cancelled)
 
 
-def _drawLabels(component, items, labelHeight=None, color=(255, 215, 0)):
+# Distinct, readable label colours cycled per project when stitching.  Chosen to
+# stay legible against Fusion's default background and to be easy to tell apart.
+_PROJECT_PALETTE = [
+    (255, 215,   0),   # gold
+    ( 80, 200, 255),   # sky blue
+    (120, 255, 120),   # green
+    (255, 130,  80),   # orange
+    (220, 120, 255),   # violet
+    (255, 240, 120),   # pale yellow
+    (120, 255, 220),   # teal
+    (255, 110, 170),   # pink
+]
+
+def project_label_color(index):
+    """Stable label colour for the project at position `index` (cycles)."""
+    return _PROJECT_PALETTE[index % len(_PROJECT_PALETTE)]
+
+
+def _drawLabels(component, items, labelHeight=None, color=(255, 215, 0), colors=None):
     """
     Draw billboard custom-graphics text labels.
 
     items: list of (text, x, y, z) tuples, with coordinates in `component` space.
+    colors: optional list (one (r,g,b) per item) for per-point colouring; when
+            omitted every label uses the single `color`.
 
     Custom graphics are session-only -- they are NOT saved with the document and
     disappear when it is reopened.
@@ -239,7 +260,7 @@ def _drawLabels(component, items, labelHeight=None, color=(255, 215, 0)):
     failures = 0
     errors = []   # collect distinct sub-step errors for reporting
 
-    for (text, x, y, z) in items:
+    for idx, (text, x, y, z) in enumerate(items):
         if text == '':
             continue
 
@@ -257,9 +278,10 @@ def _drawLabels(component, items, labelHeight=None, color=(255, 215, 0)):
             continue
 
         # Color is best-effort: a failure here must not discard the visible label.
+        itemColor = colors[idx] if colors is not None else color
         try:
             cgText.color = colorEffectCls.create(
-                adsk.core.Color.create(color[0], color[1], color[2], 255))
+                adsk.core.Color.create(itemColor[0], itemColor[1], itemColor[2], 255))
         except Exception:
             e = 'color: ' + traceback.format_exc()
             if e not in errors:
@@ -291,10 +313,14 @@ def createPointLabels(component, points, labelHeight=None, color=(255, 215, 0)):
     """
     Draw billboard point-number labels for freshly parsed Leica points.
 
+    If a point carries a 'color' (r,g,b), it is used for that point's label (so a
+    stitch can colour each project differently); otherwise `color` is used.
+
     Returns (labelCount, labelFailureCount, customGraphicsGroup, firstError).
     """
     items = [(p['num'], p['x'], p['y'], p['z']) for p in points]
-    return _drawLabels(component, items, labelHeight, color)
+    colors = [p['color'] for p in points] if any('color' in p for p in points) else None
+    return _drawLabels(component, items, labelHeight, color, colors=colors)
 
 
 def redrawSavedLabels(design, color=(255, 215, 0)):
@@ -322,4 +348,12 @@ def redrawSavedLabels(design, color=(255, 215, 0)):
     if not items:
         return (0, 0, None, None)
 
-    return _drawLabels(rootComp, items, None, color)
+    # Colour each label by its project, derived from the tag prefix of the label
+    # (e.g. '56-03_12' -> '56-03'), so reopened stitched documents keep distinct
+    # per-project colours.  Single (non-stitched) imports have one prefix and so
+    # stay a single colour.
+    tags = sorted(set(text.split('_', 1)[0] for (text, _x, _y, _z) in items))
+    tagColor = {tag: project_label_color(i) for i, tag in enumerate(tags)}
+    colors = [tagColor[text.split('_', 1)[0]] for (text, _x, _y, _z) in items]
+
+    return _drawLabels(rootComp, items, None, color, colors=colors)

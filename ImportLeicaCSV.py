@@ -415,7 +415,7 @@ def loadLeicaProjects(parentFolder):
 
 # Build the merged/labelled point list from the stitch + dedupe results.
 # Each merged point's 'num' is its label ("<MM-SS>_<n>"); meta carries provenance.
-def buildMergedPoints(merged, tags):
+def buildMergedPoints(merged, tags, tagColors=None):
     mergedPoints = []
     for m in merged:
         primary = m['sources'][0]            # earliest project (folders are sorted)
@@ -438,7 +438,10 @@ def buildMergedPoints(merged, tags):
         meta['SourceTags'] = ';'.join(sourceTags)
         meta['MergeCount'] = str(m['count'])
 
-        mergedPoints.append({'num': label, 'x': m['x'], 'y': m['y'], 'z': m['z'], 'meta': meta})
+        point = {'num': label, 'x': m['x'], 'y': m['y'], 'z': m['z'], 'meta': meta}
+        if tagColors is not None:
+            point['color'] = tagColors.get(tag, (255, 215, 0))   # colour by project
+        mergedPoints.append(point)
     return mergedPoints
 
 
@@ -472,6 +475,14 @@ _STITCH_MIN_OVERLAP = 3
 # anchors farther apart.
 _STITCH_MIN_ANCHOR_SEP_CM = 150.0
 
+# Optional "full triple" filter: when set (cm), no two of the three points used
+# to seed a match may be closer than this -- a harder prune that forces
+# well-spread, better-conditioned triples and is noticeably faster.  Leave None
+# to keep the safer seed-pair-only filter above.  Enable it (e.g. 150.0) once you
+# reliably capture 3+ shared anchors spread well apart per overlap; it will drop
+# overlaps whose only shared points are clustered (e.g. all on one wall).
+_STITCH_TRIPLE_MIN_SEP_CM = None
+
 
 # Main stitch routine: load projects, register, de-dupe, write CSV, import.
 def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True):
@@ -489,14 +500,18 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
                         0, len(projects), 0)
 
     result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
-                                    min_baseline=_STITCH_MIN_ANCHOR_SEP_CM)
+                                    min_baseline=_STITCH_MIN_ANCHOR_SEP_CM,
+                                    min_triple_sep=_STITCH_TRIPLE_MIN_SEP_CM)
     merged = stitch.dedupe(result['global_points'], tolCm)
 
     progressDialog.hide()
 
     folderNames = [p['name'] for p in projects]
     tags = stitch.assign_unique_tags(folderNames, 'MMSS')
-    mergedPoints = buildMergedPoints(merged, tags)
+    # Stable colour per project, in capture (folder) order, so each project's
+    # labels are drawn in a distinct colour.
+    tagColors = {tags[f]: leica.project_label_color(i) for i, f in enumerate(folderNames)}
+    mergedPoints = buildMergedPoints(merged, tags, tagColors)
 
     # Optionally move the lowest point to the origin so all Z >= 0.
     if normalize:
