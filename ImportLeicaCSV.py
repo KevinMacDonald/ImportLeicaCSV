@@ -1289,6 +1289,12 @@ def run(context):
         _app = adsk.core.Application.get()
         _ui = _app.userInterface
 
+        # Start from a clean handler list each run.  Re-running the add-in without
+        # a Stop would otherwise leave the previous run's event handlers attached
+        # AND append new ones, so every command dialog would build its inputs
+        # twice (and execute handlers fire twice).
+        _handlers = []
+
         # Register the custom event used to show the copyable text dialog after a
         # command finishes.  Unregister any stale registration first.
         try:
@@ -1312,9 +1318,13 @@ def run(context):
             oldImportDef.deleteMe()
 
         # Command to stitch multiple Leica project folders into one point cloud.
+        # Delete any existing definition first so we attach exactly ONE
+        # commandCreated handler (re-adding to a surviving definition is what
+        # makes the dialog show everything twice).
         stitchCmdDef = _ui.commandDefinitions.itemById(_STITCH_CMD_ID)
-        if not stitchCmdDef:
-            stitchCmdDef = _ui.commandDefinitions.addButtonDefinition(_STITCH_CMD_ID, 'Stitch Leica Projects', 'Combine several Leica project folders into one de-duplicated point cloud by auto-matching shared points.')
+        if stitchCmdDef:
+            stitchCmdDef.deleteMe()
+        stitchCmdDef = _ui.commandDefinitions.addButtonDefinition(_STITCH_CMD_ID, 'Stitch Leica Projects', 'Combine several Leica project folders into one de-duplicated point cloud by auto-matching shared points.')
         onStitchCreated = StitchCommandCreatedHandler()
         stitchCmdDef.commandCreated.add(onStitchCreated)
         _handlers.append(onStitchCreated)
@@ -1322,8 +1332,9 @@ def run(context):
         # Command to show/hide the point-number labels (rebuilds them from saved
         # metadata if none currently exist, e.g. after reopening the file).
         toggleCmdDef = _ui.commandDefinitions.itemById(_TOGGLE_LABELS_CMD_ID)
-        if not toggleCmdDef:
-            toggleCmdDef = _ui.commandDefinitions.addButtonDefinition(_TOGGLE_LABELS_CMD_ID, 'Toggle Leica Point Labels', 'Show or hide the point-number labels (the points stay). Rebuilds them from saved metadata if none exist.')
+        if toggleCmdDef:
+            toggleCmdDef.deleteMe()
+        toggleCmdDef = _ui.commandDefinitions.addButtonDefinition(_TOGGLE_LABELS_CMD_ID, 'Toggle Leica Point Labels', 'Show or hide the point-number labels (the points stay). Rebuilds them from saved metadata if none exist.')
         onToggleCreated = ToggleLabelsCommandCreatedHandler()
         toggleCmdDef.commandCreated.add(onToggleCreated)
         _handlers.append(onToggleCreated)
