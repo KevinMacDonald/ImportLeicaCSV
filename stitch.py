@@ -491,7 +491,7 @@ def connected_components(n, edges):
     return list(comps.values())
 
 def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5.0,
-                    min_baseline=None, min_triple_sep=None):
+                    min_baseline=None, min_triple_sep=None, anchor_count=None):
     """
     For every pair of projects, register them and record the overlap.
     Returns edges: dict (i,j)->{'inliers','R','t','rmsd'} mapping j into i's frame.
@@ -501,6 +501,13 @@ def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5
     settle for 3 -- provided the minimal match is well-conditioned: the 3 points
     must be non-collinear AND align tightly (low residual), so a coincidental
     3-point match can't be accepted.
+
+    anchor_count: if set, only the FIRST N points of each project are considered
+    as match candidates.  When the operator deliberately captures the shared
+    anchor points first (and consistently), this removes the dense, ambiguous
+    body of scan points from matching entirely -- far fewer coincidental matches,
+    and much faster.  The transform is still applied to every point downstream.
+    Slicing preserves indices, so matches still index the full point lists.
     """
     if rmsd_gate is None:
         rmsd_gate = tol * 0.6
@@ -508,7 +515,12 @@ def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5
     n = len(projects)
     for i in range(n):
         for j in range(i + 1, n):
-            res = register(projects[j]['points'], projects[i]['points'], tol, min_overlap,
+            ptsB = projects[j]['points']
+            ptsA = projects[i]['points']
+            if anchor_count:
+                ptsB = ptsB[:anchor_count]
+                ptsA = ptsA[:anchor_count]
+            res = register(ptsB, ptsA, tol, min_overlap,
                            max_tilt_deg=max_tilt_deg, min_baseline=min_baseline,
                            min_triple_sep=min_triple_sep)
             if not res or res['inliers'] < min_overlap:
@@ -593,7 +605,7 @@ def _global_transforms(n, edges, root=0):
     return transforms, used_edges, connected
 
 def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0,
-                    min_baseline=None, min_triple_sep=None):
+                    min_baseline=None, min_triple_sep=None, anchor_count=None):
     """
     Stitch all projects into one frame.
 
@@ -614,7 +626,8 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
     """
     n = len(projects)
     edges = build_adjacency(projects, tol, min_overlap, max_tilt_deg=max_tilt_deg,
-                            min_baseline=min_baseline, min_triple_sep=min_triple_sep)
+                            min_baseline=min_baseline, min_triple_sep=min_triple_sep,
+                            anchor_count=anchor_count)
 
     if root is None:
         comps = connected_components(n, edges)
@@ -635,7 +648,12 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
             for orphan in [i for i in range(n) if transforms[i] is None]:
                 best = None
                 for c in linked:
-                    res = register_yaw2(projects[orphan]['points'], projects[c]['points'], tol)
+                    oPts = projects[orphan]['points']
+                    cPts = projects[c]['points']
+                    if anchor_count:
+                        oPts = oPts[:anchor_count]
+                        cPts = cPts[:anchor_count]
+                    res = register_yaw2(oPts, cPts, tol)
                     if res and (best is None or res['inliers'] > best['inliers'] or
                                 (res['inliers'] == best['inliers'] and res['rmsd'] < best['rmsd'])):
                         res = dict(res)
