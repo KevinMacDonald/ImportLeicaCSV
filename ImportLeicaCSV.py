@@ -567,9 +567,11 @@ _STITCH_MIN_ANCHOR_SEP_CM = 150.0
 # > 0, the "full triple" filter is on: no two of the three points used to seed a
 # match may be closer than it -- a harder prune that forces well-spread,
 # better-conditioned triples and is noticeably faster, but drops overlaps whose
-# only shared points are clustered (e.g. all on one wall).  None/0 seeds the
-# field as off (the safer seed-pair-only filter above still applies).
-_STITCH_TRIPLE_MIN_SEP_CM = None
+# only shared points are clustered (e.g. all on one wall).  0 seeds the field as
+# off (the safer seed-pair-only filter above still applies).
+# 200 cm = 2.0 m: the operator never intentionally captures anchor points closer
+# than ~2 m, so anything closer can't be two distinct anchors.
+_STITCH_TRIPLE_MIN_SEP_CM = 200.0
 
 
 # Main stitch routine: load projects, register, de-dupe, write CSV, import.
@@ -626,7 +628,7 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
     paramLines.append("   Max anchor points:  {}".format(
         "{} (match on first {} pts/project)".format(anchorN, anchorN) if anchorN else "all points"))
     paramLines.append("   Min anchor spacing: {}".format(
-        "{:.0f} cm (triple filter on)".format(tripleSep) if tripleSep else "off"))
+        "{:.2f} m (triple filter on)".format(tripleSep / 100.0) if tripleSep else "off"))
     paramLines.append("   Show labels:        {}".format(bool(showLabels)))
     paramLines.append("   Lowest pt at origin: {}".format(bool(normalize)))
     paramLines.append("   Projects included ({}):".format(len(projects)))
@@ -786,12 +788,14 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 _STITCH_INPUT_ANCHOR_COUNT, 'Max Anchor Points (0 = all)',
                 0, 1000, 1, _STITCH_ANCHOR_COUNT_DEFAULT)
 
-            # Optional anchor-spacing / "triple" filter.  0 = off (safe default).
-            # When > 0, no two of the three points used to seed a match may be
-            # closer than this -- faster, and forces well-spread anchors.
+            # Optional anchor-spacing / "triple" filter.  0 = off.  When > 0, no
+            # two of the three points used to seed a match may be closer than this
+            # -- faster, and forces well-spread anchors.  Displayed in metres so it
+            # lines up with the point XYZ data (the value is internal cm either
+            # way; createByReal takes internal cm, so 200 cm shows as "2 m").
             tripleDefault = _STITCH_TRIPLE_MIN_SEP_CM if _STITCH_TRIPLE_MIN_SEP_CM else 0.0
             inputs.addValueInput(
-                _STITCH_INPUT_TRIPLE_SEP, 'Min Anchor Spacing (0 = off)', 'cm',
+                _STITCH_INPUT_TRIPLE_SEP, 'Min Anchor Spacing (0 = off)', 'm',
                 adsk.core.ValueInput.createByReal(tripleDefault))
 
             inputs.addBoolValueInput(_STITCH_INPUT_SHOW_LABELS, 'Show Point Number Labels', True, '', True)
