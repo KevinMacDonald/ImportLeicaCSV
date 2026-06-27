@@ -295,6 +295,46 @@ def clearLabels(design):
         pass
 
 
+# Sketch-name prefixes this add-in gives the point clouds it creates.  A re-import
+# is meant to REPLACE the previous result, so these are deleted first; otherwise
+# each run leaves its sketch (and the saved POINT attributes that rebuild labels)
+# behind, and old labels/points pile up across runs and restarts.
+_GENERATED_SKETCH_PREFIXES = ('Stitched Leica Points', 'Leica Points - ', 'CSV Points - ')
+
+
+def deleteGeneratedSketches(design):
+    """
+    Delete sketches this add-in created in earlier runs (across all components),
+    so a re-import starts from a clean slate.  Removing a sketch also removes its
+    points and their POINT attributes, so stale labels can't be rebuilt later.
+
+    Returns the number of sketches removed.
+    """
+    removed = 0
+    if design is None:
+        return removed
+    try:
+        comps = design.allComponents
+        for ci in range(comps.count):
+            sketches = comps.item(ci).sketches
+            # Walk backwards: the collection re-indexes as we delete from it.
+            for si in range(sketches.count - 1, -1, -1):
+                try:
+                    sk = sketches.item(si)
+                    name = sk.name
+                except Exception:
+                    continue
+                if any(name.startswith(p) for p in _GENERATED_SKETCH_PREFIXES):
+                    try:
+                        sk.deleteMe()
+                        removed += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return removed
+
+
 # Import a Leica CSV: parse it, then create sketch points, number labels, and
 # store each row's metadata as attributes on the points.
 def importLeicaFile(design):
@@ -536,7 +576,12 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     except Exception:
         reportWritten = False
 
-    # Import the stitched cloud into the active component.
+    # Import the stitched cloud into the active component.  First clear out any
+    # prior result from this add-in (old labels AND the old sketches/points that
+    # rebuild them), so a re-import replaces rather than accumulates.
+    clearLabels(design)
+    deleteGeneratedSketches(design)
+
     targetComp = design.activeComponent
     theSketch = targetComp.sketches.add(targetComp.xYConstructionPlane)
     theSketch.name = "Stitched Leica Points - " + theSketch.name
@@ -552,9 +597,6 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     theSketch.isComputeDeferred = False
     theSketch.areProfilesShown = False
     importProgress.hide()
-
-    # Remove any leftover labels from a previous import before drawing new ones.
-    clearLabels(design)
 
     labelError = None
     if showLabels and not cancelled:
