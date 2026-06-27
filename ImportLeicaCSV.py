@@ -34,6 +34,24 @@ _STITCH_INPUT_TOLERANCE = 'stitchToleranceInputId'
 _STITCH_INPUT_SHOW_LABELS = 'stitchShowLabelsInputId'
 _STITCH_INPUT_NORMALIZE = 'stitchNormalizeInputId'
 _STITCH_INPUT_TRIPLE_SEP = 'stitchTripleSepInputId'
+_STITCH_INPUT_ANCHOR_COUNT = 'stitchAnchorCountInputId'
+_STITCH_INPUT_ALL = 'stitchAllProjectsInputId'
+
+# Match only on each project's first N points (the deliberately-captured shared
+# anchors).  0 = off (match on all points).  Default on at 5: with anchors first,
+# this removes the dense scan body from matching -- far fewer false matches and
+# near-instant -- and a project whose anchors don't match is simply orphaned and
+# noted in the report.
+_STITCH_ANCHOR_COUNT_DEFAULT = 5
+
+def _stitch_proj_input_id(i):
+    """Command-input id for the i-th project's include checkbox."""
+    return 'stitchProj_{}'.format(i)
+
+# Set by the Stitch dialog (folder is chosen up front so its projects can be
+# listed as checkboxes); read back by the execute handler.
+_stitchParentFolder = None
+_stitchProjectFolders = []
 
 # Default point-match tolerance (cm).  Overlap count is handled automatically.
 _STITCH_DEFAULT_TOLERANCE_CM = 3.0
@@ -184,9 +202,14 @@ class ShowTextEventHandler(adsk.core.CustomEventHandler):
         super().__init__()
     def notify(self, args):
         try:
+            # Recreate the definition each time so exactly ONE commandCreated
+            # handler is attached.  Re-using a surviving definition stacked a new
+            # handler per run, so the results dialog built its text box multiple
+            # times -- the "doubled-up" content.
             cmdDef = _ui.commandDefinitions.itemById(_SHOW_TEXT_CMD_ID)
-            if not cmdDef:
-                cmdDef = _ui.commandDefinitions.addButtonDefinition(_SHOW_TEXT_CMD_ID, 'Import Leica CSV - Details', '')
+            if cmdDef:
+                cmdDef.deleteMe()
+            cmdDef = _ui.commandDefinitions.addButtonDefinition(_SHOW_TEXT_CMD_ID, 'Import Leica CSV - Details', '')
             onCreated = ShowTextCommandCreatedHandler()
             cmdDef.commandCreated.add(onCreated)
             _handlers.append(onCreated)
@@ -420,9 +443,29 @@ def importLeicaFile(design):
 # Stitch Leica Projects: combine several project folders into one point cloud.
 # ---------------------------------------------------------------------------
 
+# List the immediate subfolders that contain a Leica CSV (without parsing them),
+# in chronological (name-sorted) order.  Used to populate the project checkboxes.
+def scanProjectFolders(parentFolder):
+    folders = []
+    try:
+        for entry in sorted(os.listdir(parentFolder)):
+            full = os.path.join(parentFolder, entry)
+            if not os.path.isdir(full):
+                continue
+            for fname in sorted(os.listdir(full)):
+                if fname.lower().endswith('.csv') and leica.looksLikeLeicaFile(os.path.join(full, fname)):
+                    folders.append(full)
+                    break
+    except Exception:
+        pass
+    return folders
+
+
 # Find each immediate subfolder's Leica CSV and parse it.  Returns
 # (projects, skippedFolders) where projects = [{'name': folderPath, 'points':[...]}].
-def loadLeicaProjects(parentFolder):
+# includeFolders, if given, restricts loading to those folder paths (the user's
+# checkbox selection), so projects can be omitted to debug a stitch.
+def loadLeicaProjects(parentFolder, includeFolders=None):
     projects = []
     skipped = []
 
@@ -431,6 +474,10 @@ def loadLeicaProjects(parentFolder):
         full = os.path.join(parentFolder, entry)
         if os.path.isdir(full):
             subdirs.append(full)
+
+    if includeFolders is not None:
+        wanted = set(os.path.normcase(os.path.abspath(f)) for f in includeFolders)
+        subdirs = [d for d in subdirs if os.path.normcase(os.path.abspath(d)) in wanted]
 
     for folder in subdirs:
         csvPath = None
@@ -526,10 +573,11 @@ _STITCH_TRIPLE_MIN_SEP_CM = None
 
 
 # Main stitch routine: load projects, register, de-dupe, write CSV, import.
-def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True, tripleSepCm=None):
+def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True, tripleSepCm=None,
+                        includeFolders=None, anchorCount=None):
     global _labelGroups
 
-    (projects, skipped) = loadLeicaProjects(parentFolder)
+    (projects, skipped) = loadLeicaProjects(parentFolder, includeFolders=includeFolders)
 
     if len(projects) < 1:
         _ui.messageBox("No project folders with Leica CSVs found under:\n{}".format(parentFolder))
@@ -542,9 +590,11 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
 
     # Triple filter comes from the dialog's anchor-spacing field (cm); 0/None = off.
     tripleSep = tripleSepCm if (tripleSepCm and tripleSepCm > 0) else None
+    # Anchor-only matching: use each project's first N points; 0/None = all.
+    anchorN = anchorCount if (anchorCount and anchorCount > 0) else None
     result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
                                     min_baseline=_STITCH_MIN_ANCHOR_SEP_CM,
-                                    min_triple_sep=tripleSep)
+                                    min_triple_sep=tripleSep, anchor_count=anchorN)
     merged = stitch.dedupe(result['global_points'], tolCm)
 
     progressDialog.hide()
@@ -607,8 +657,22 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         _labelGroups.append(cgGroup)
         _app.activeViewport.refresh()
 
-    # Build the report.
+    # Build the report.  Lead with the parameters this run used, so a saved or
+    # pasted report is self-describing.
     lines = []
+    lines.append("=== Run parameters ===")
+    lines.append("   Match tolerance:    {:.2f} cm".format(tolCm))
+    lines.append("   Max anchor points:  {}".format(
+        "{} (match on first {} pts/project)".format(anchorN, anchorN) if anchorN else "all points"))
+    lines.append("   Min anchor spacing: {}".format(
+        "{:.0f} cm (triple filter on)".format(tripleSep) if tripleSep else "off"))
+    lines.append("   Show labels:        {}".format(bool(showLabels)))
+    lines.append("   Lowest pt at origin: {}".format(bool(normalize)))
+    lines.append("   Projects included ({}):".format(len(projects)))
+    for p in projects:
+        lines.append("      - {}".format(os.path.basename(p['name'])))
+    lines.append("")
+
     lines.append("Stitched {} of {} project(s) into '{}'.".format(
         len(projects) - len(result['unmatched']), len(projects), theSketch.name))
     lines.append("Merged to {} unique point(s) from {} measured point(s).".format(
@@ -691,12 +755,33 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
         super().__init__()
     def notify(self, args):
         try:
+            global _stitchParentFolder, _stitchProjectFolders
             cmd = adsk.core.Command.cast(args.command)
             inputs = cmd.commandInputs
+
+            # Choose the parent folder up front, so its projects can be listed as
+            # checkboxes the user can selectively omit (useful for debugging which
+            # project is throwing the stitch off).
+            folderDialog = _ui.createFolderDialog()
+            folderDialog.title = 'Select parent folder containing Leica project subfolders'
+            if folderDialog.showDialog() != adsk.core.DialogResults.DialogOK:
+                _stitchParentFolder = None
+                _stitchProjectFolders = []
+                inputs.addTextBoxCommandInput(
+                    'stitch_info', '', 'No folder selected. Cancel and re-run the command.', 2, True)
+                return
+            _stitchParentFolder = folderDialog.folder
+            _stitchProjectFolders = scanProjectFolders(_stitchParentFolder)
 
             inputs.addValueInput(
                 _STITCH_INPUT_TOLERANCE, 'Match Tolerance', 'cm',
                 adsk.core.ValueInput.createByReal(_STITCH_DEFAULT_TOLERANCE_CM))
+
+            # Match only on each project's first N points (the captured anchors).
+            # 0 = match on all points.
+            inputs.addIntegerSpinnerCommandInput(
+                _STITCH_INPUT_ANCHOR_COUNT, 'Max Anchor Points (0 = all)',
+                0, 1000, 1, _STITCH_ANCHOR_COUNT_DEFAULT)
 
             # Optional anchor-spacing / "triple" filter.  0 = off (safe default).
             # When > 0, no two of the three points used to seed a match may be
@@ -710,16 +795,52 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 
             inputs.addBoolValueInput(_STITCH_INPUT_NORMALIZE, 'Lowest Point At Origin (Z >= 0)', True, '', True)
 
-            inputs.addTextBoxCommandInput(
-                'stitch_info', '',
-                'Pick a parent folder of project subfolders (each with a Leica CSV in metres). '
-                'One project just imports; several are matched automatically by their shared '
-                'points (4+ preferred, min 3 non-collinear, 2 as a warned fallback). '
-                'Duplicate shots are cleaned up.', 4, True)
+            # Project selection: an "All" toggle plus one checkbox per project.
+            if _stitchProjectFolders:
+                inputs.addTextBoxCommandInput(
+                    'stitch_projects_label', '',
+                    '<b>Projects to include</b> (uncheck to omit):', 1, True)
+                inputs.addBoolValueInput(_STITCH_INPUT_ALL, 'All', True, '', True)
+                for i, folder in enumerate(_stitchProjectFolders):
+                    inputs.addBoolValueInput(
+                        _stitch_proj_input_id(i), os.path.basename(folder), True, '', True)
+            else:
+                inputs.addTextBoxCommandInput(
+                    'stitch_info', '',
+                    'No project subfolders with a Leica CSV were found under the selected folder.',
+                    2, True)
 
             onExecute = StitchCommandExecuteHandler()
             cmd.execute.add(onExecute)
             _handlers.append(onExecute)
+
+            onChanged = StitchInputChangedHandler()
+            cmd.inputChanged.add(onChanged)
+            _handlers.append(onChanged)
+        except:
+            if _ui:
+                _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
+
+
+# Keeps the "All" checkbox and the per-project checkboxes in sync.
+class StitchInputChangedHandler(adsk.core.InputChangedEventHandler):
+    def __init__(self):
+        super().__init__()
+    def notify(self, args):
+        try:
+            changed = args.input
+            inputs = args.inputs
+            projIds = [_stitch_proj_input_id(i) for i in range(len(_stitchProjectFolders))]
+            allInput = inputs.itemById(_STITCH_INPUT_ALL)
+            if changed.id == _STITCH_INPUT_ALL and allInput is not None:
+                for pid in projIds:                     # All -> every project
+                    ci = inputs.itemById(pid)
+                    if ci is not None:
+                        ci.value = allInput.value
+            elif changed.id in projIds and allInput is not None:
+                states = [inputs.itemById(pid).value for pid in projIds if inputs.itemById(pid)]
+                if states:                              # All reflects "every project on"
+                    allInput.value = all(states)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
@@ -735,19 +856,31 @@ class StitchCommandExecuteHandler(adsk.core.CommandEventHandler):
                 _ui.messageBox('No active Fusion design.')
                 return
 
+            # Folder was chosen when the dialog opened.  If it was cancelled or had
+            # no projects, there is nothing to do.
+            if not _stitchParentFolder or not _stitchProjectFolders:
+                return
+
             inputs = args.command.commandInputs
             tolCm = inputs.itemById(_STITCH_INPUT_TOLERANCE).value     # internal unit is cm
             showLabels = inputs.itemById(_STITCH_INPUT_SHOW_LABELS).value
             normalize = inputs.itemById(_STITCH_INPUT_NORMALIZE).value
             tripleSepCm = inputs.itemById(_STITCH_INPUT_TRIPLE_SEP).value   # cm; 0 = off
+            anchorCount = inputs.itemById(_STITCH_INPUT_ANCHOR_COUNT).value  # 0 = all
 
-            folderDialog = _ui.createFolderDialog()
-            folderDialog.title = 'Select parent folder containing Leica project subfolders'
-            if folderDialog.showDialog() != adsk.core.DialogResults.DialogOK:
+            # Only the checked projects.
+            selected = []
+            for i, folder in enumerate(_stitchProjectFolders):
+                ci = inputs.itemById(_stitch_proj_input_id(i))
+                if ci is None or ci.value:
+                    selected.append(folder)
+            if not selected:
+                _ui.messageBox('No projects selected to stitch.')
                 return
 
-            stitchLeicaProjects(design, folderDialog.folder, tolCm, showLabels, normalize,
-                                tripleSepCm=tripleSepCm)
+            stitchLeicaProjects(design, _stitchParentFolder, tolCm, showLabels, normalize,
+                                tripleSepCm=tripleSepCm, includeFolders=selected,
+                                anchorCount=anchorCount)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
