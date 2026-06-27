@@ -20,16 +20,20 @@ import leica, stitch
 DATA = os.path.join(HERE, 'test_data', 'LeicaProjects')
 TOL = 3.0   # cm
 
-# Expected results for the bundled real data (3 leveled projects).
+# Expected results for the bundled real data (5 leveled projects: 3 original +
+# 2 added later that overlap via a near-vertical wall).
 EXPECT = {
-    'project_counts': {'19-56-03': 30, '20-32-51': 28, '20-53-18': 30},
+    'project_counts': {'19-56-03': 30, '20-32-51': 28, '20-53-18': 30,
+                       '22-49-48': 46, '23-26-05': 89},
     'root': '32-51',
-    'edges': {'56-03': 5, '53-18': 3},   # neighbour-tag -> shared point count
-    'max_tilt_deg': 1.0,
+    # Spanning-tree child-tag -> shared point count (the chain
+    # 32-51 -> 56-03 -> 49-48 -> 26-05, plus 32-51 -> 53-18).
+    'edges': {'56-03': 5, '49-48': 3, '26-05': 6, '53-18': 3},
+    'max_tilt_deg': 3.5,   # the genuine 49-48<->26-05 wall edge tilts ~3.06 deg
     'two_point': 0,
     'orphans': 0,
-    'measured': 88,
-    'merged': 79,
+    'measured': 223,
+    'merged': 202,
 }
 
 
@@ -79,8 +83,7 @@ def main():
     maxTilt = 0.0
     for (u, v, w) in result['used_edges']:
         e = result['edges'].get((min(u, v), max(u, v)))
-        neighbour = tag(v) if tag(u) == EXPECT['root'] else tag(u)
-        edges[neighbour] = e['inliers']
+        edges[tag(v)] = e['inliers']        # v is the newly-linked child
         maxTilt = max(maxTilt, stitch.vertical_tilt_deg(e['R']))
     check(edges == EXPECT['edges'], 'edges {} != {}'.format(edges, EXPECT['edges']))
     check(maxTilt < EXPECT['max_tilt_deg'],

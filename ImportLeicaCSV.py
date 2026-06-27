@@ -240,23 +240,16 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                     except Exception:
                         pass
                 _app.activeViewport.refresh()
-                msg = 'Point labels are now ' + ('VISIBLE.' if newState else 'HIDDEN.')
             elif design is None:
-                msg = 'Open a Fusion design first.'
+                pass
             else:
                 # No labels -> rebuild them from the saved point metadata.
                 (count, failures, cgGroup, labelError) = leica.redrawSavedLabels(design)
-                if count == 0 and cgGroup is None:
-                    msg = 'No Leica points found in this design to label.'
-                else:
+                if not (count == 0 and cgGroup is None):
                     _app.activeViewport.refresh()
-                    msg = 'Rebuilt {} point label(s).'.format(count)
-                    if failures > 0:
-                        msg += ' ({} could not be created.)'.format(failures)
+                    # Surface only genuine errors; the action itself is silent.
                     if labelError:
-                        showCopyableText(msg + '\n\nFirst label error:\n' + labelError)
-
-            cmd.commandInputs.addTextBoxCommandInput('toggle_info', '', msg, 2, True)
+                        showCopyableText('First label error:\n' + labelError)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
@@ -470,6 +463,15 @@ def writeMergedCSV(path, mergedPoints):
 # for a well-conditioned 3.
 _STITCH_MIN_OVERLAP = 3
 
+# Minimum separation (cm) between two points for the stitcher to seed a match
+# hypothesis from them.  Anchor points shared between projects are placed well
+# apart (at least ~1.5-2 m), so a closer pair can't be two distinct anchors.
+# Skipping close pairs prunes the dense rapid-fire shots that otherwise slow the
+# search, without dropping any genuine match (inlier counting still uses every
+# point).  Keep below the smallest real anchor separation; raise it as you space
+# anchors farther apart.
+_STITCH_MIN_ANCHOR_SEP_CM = 150.0
+
 
 # Main stitch routine: load projects, register, de-dupe, write CSV, import.
 def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True):
@@ -486,7 +488,8 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
                         'Matching {} projects by shared points...'.format(len(projects)),
                         0, len(projects), 0)
 
-    result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None)
+    result = stitch.stitch_projects(projects, tolCm, min_overlap=_STITCH_MIN_OVERLAP, root=None,
+                                    min_baseline=_STITCH_MIN_ANCHOR_SEP_CM)
     merged = stitch.dedupe(result['global_points'], tolCm)
 
     progressDialog.hide()

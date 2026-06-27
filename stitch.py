@@ -246,7 +246,8 @@ def _match_quality(matches, A, tol):
     return (count * penalty, penalty >= 1.0)
 
 
-def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=200000, max_tilt_deg=None):
+def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=200000,
+             max_tilt_deg=None, min_baseline=None):
     """
     Find the rigid transform mapping project B's points into project A's frame
     by auto-matching shared points (no labels).  Returns a dict:
@@ -297,6 +298,14 @@ def register(ptsB, ptsA, tol, min_overlap=3, good_enough=6, max_hypotheses=20000
     for k in range(nB):
         for l in range(k + 1, nB):
             dB = _dist(B[k], B[l])
+            # Only seed a hypothesis from a well-separated pair.  When the caller
+            # guarantees anchor points sit at least min_baseline apart, a closer
+            # pair can't be two distinct anchors -- skipping it prunes the dense
+            # rapid-fire shots that otherwise explode the search and gives a
+            # better-conditioned baseline.  Inlier counting still matches every
+            # point, so nearby true points are never lost.
+            if min_baseline is not None and dB < min_baseline:
+                continue
             for (i, j) in a_pairs_near(dB):
                 if abs(Ad[i][j] - dB) > tol:
                     continue
@@ -464,7 +473,7 @@ def connected_components(n, edges):
         comps.setdefault(find(i), []).append(i)
     return list(comps.values())
 
-def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5.0):
+def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5.0, min_baseline=None):
     """
     For every pair of projects, register them and record the overlap.
     Returns edges: dict (i,j)->{'inliers','R','t','rmsd'} mapping j into i's frame.
@@ -482,7 +491,7 @@ def build_adjacency(projects, tol, min_overlap=3, rmsd_gate=None, max_tilt_deg=5
     for i in range(n):
         for j in range(i + 1, n):
             res = register(projects[j]['points'], projects[i]['points'], tol, min_overlap,
-                           max_tilt_deg=max_tilt_deg)
+                           max_tilt_deg=max_tilt_deg, min_baseline=min_baseline)
             if not res or res['inliers'] < min_overlap:
                 continue
 
@@ -510,24 +519,36 @@ def _global_transforms(n, edges, root=0):
     each project into the root frame.  Returns (transforms, used_edges, connected).
     transforms[i] = (R,t) mapping project i -> root frame, or None if unreachable.
     """
-    # Adjacency with both directions; weight = inliers.
+    # Adjacency with both directions; carry inliers plus the fit quality used to
+    # break ties.  Tilt and rmsd are direction-independent (tilt(R) == tilt(R^T)).
     adj = {i: [] for i in range(n)}
     for (i, j), e in edges.items():
-        adj[i].append((j, e['inliers'], e['R'], e['t'], False))   # j in i frame
-        adj[j].append((i, e['inliers'], e['R'], e['t'], True))    # need inverse
+        tilt = vertical_tilt_deg(e['R'])
+        adj[i].append((j, e['inliers'], tilt, e['rmsd'], e['R'], e['t'], False))  # j in i frame
+        adj[j].append((i, e['inliers'], tilt, e['rmsd'], e['R'], e['t'], True))   # need inverse
 
     transforms = [None] * n
     transforms[root] = _IDENTITY
     used_edges = []
-    # Greedy Prim-like growth choosing the strongest overlap edge to a new node.
+    # Greedy Prim-like growth.  Among edges to a new node, prefer the strongest
+    # overlap (most inliers), then break ties by the LOWEST tilt and then lowest
+    # rmsd.  Leveled captures share the vertical, so a genuine inter-project
+    # transform is a near-pure yaw (tilt ~ 0); a coincidental match that ties on
+    # inlier count is betrayed by its larger tilt.  Selecting on
+    # (inliers, -tilt, -rmsd, node) is also fully DETERMINISTIC, so the stitch no
+    # longer depends on dict/set iteration order -- which differs across Python
+    # builds and could otherwise flip a project's heading between runs/machines.
     visited = {root}
     while len(visited) < n:
         bestEdge = None  # (weight, fromNode, toNode, R, t, inverse)
-        for u in visited:
-            for (v, w, R, t, inverse) in adj[u]:
+        bestKey = None
+        for u in sorted(visited):
+            for (v, w, tilt, erms, R, t, inverse) in adj[u]:
                 if v in visited:
                     continue
-                if bestEdge is None or w > bestEdge[0]:
+                key = (w, -tilt, -erms, -v)   # maximize: inliers, low tilt, low rmsd
+                if bestKey is None or key > bestKey:
+                    bestKey = key
                     bestEdge = (w, u, v, R, t, inverse)
         if bestEdge is None:
             break  # disconnected remainder
@@ -552,7 +573,7 @@ def _global_transforms(n, edges, root=0):
     connected = len(visited) == n
     return transforms, used_edges, connected
 
-def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0):
+def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0, min_baseline=None):
     """
     Stitch all projects into one frame.
 
@@ -572,7 +593,8 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
                         {'num','x','y','z','meta','project','pindex'}
     """
     n = len(projects)
-    edges = build_adjacency(projects, tol, min_overlap, max_tilt_deg=max_tilt_deg)
+    edges = build_adjacency(projects, tol, min_overlap, max_tilt_deg=max_tilt_deg,
+                            min_baseline=min_baseline)
 
     if root is None:
         comps = connected_components(n, edges)
