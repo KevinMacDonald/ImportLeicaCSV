@@ -711,6 +711,19 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
                     ctag, ptag, info['n'], info['mode'], info.get('rmsd') or 0.0, warn))
             for (cn, pn) in info.get('missing', []):
                 mapLines.append("        ! anchor {} --> {}: point number not found".format(cn, pn))
+            # Anchor-pair distance check: the spacing between two anchors is the
+            # same in both projects (rigid invariant), so a big difference means a
+            # wrong point.  Flag well above the dedup tolerance so ordinary anchor
+            # imprecision (a few cm) doesn't cry wolf.
+            mismatchCm = max(20.0, 5.0 * tolCm)
+            for dc in info.get('dist_checks', []):
+                bad = abs(dc['diff']) > mismatchCm
+                mapLines.append(
+                    "        {} {}#{}~#{} = {:.1f} cm  vs  {}#{}~#{} = {:.1f} cm   diff {:+.1f} cm".format(
+                        "WRONG POINT?" if bad else "ok          ",
+                        ctag, dc['child'][0], dc['child'][1], dc['child_dist'],
+                        ptag, dc['parent'][0], dc['parent'][1], dc['parent_dist'],
+                        dc['diff']))
 
         # Structural problems (cycles, multiple parents, no path to root).
         def _structMsg(kind, idx):

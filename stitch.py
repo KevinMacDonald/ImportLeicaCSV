@@ -836,8 +836,8 @@ def stitch_from_map(projects, root_idx, edges, tol):
     child_xform = {}    # child_idx -> (parent_idx, R, t)
     for (c, par, anchors) in edges:
         info = {'child': c, 'parent': par, 'n': 0, 'missing': [],
-                'mode': None, 'rmsd': None, 'error': None}
-        src, dst = [], []
+                'mode': None, 'rmsd': None, 'error': None, 'dist_checks': []}
+        src, dst, anums = [], [], []
         for (cn, pn) in anchors:
             cp = by_num[c].get(str(cn))
             pp = by_num[par].get(str(pn))
@@ -846,7 +846,22 @@ def stitch_from_map(projects, root_idx, edges, tol):
                 continue
             src.append((cp['x'], cp['y'], cp['z']))
             dst.append((pp['x'], pp['y'], pp['z']))
+            anums.append((cn, pn))
         info['n'] = len(src)
+
+        # Pairwise anchor-distance check: the separation between two anchors is
+        # invariant under any rigid transform, so if the child's distance differs
+        # from the parent's, one of those points was mis-identified.  This catches
+        # a wrong pick even on a 2-anchor link (where the fit alone can't).
+        for a in range(len(src)):
+            for b in range(a + 1, len(src)):
+                cd = _dist(src[a], src[b])
+                pd = _dist(dst[a], dst[b])
+                info['dist_checks'].append({
+                    'child': (anums[a][0], anums[b][0]),
+                    'parent': (anums[a][1], anums[b][1]),
+                    'child_dist': cd, 'parent_dist': pd, 'diff': cd - pd})
+
         R, t, mode = transform_from_correspondences(src, dst, tol)
         if R is None:
             info['error'] = mode
