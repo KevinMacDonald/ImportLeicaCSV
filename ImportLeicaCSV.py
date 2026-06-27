@@ -712,15 +712,16 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
             for (cn, pn) in info.get('missing', []):
                 mapLines.append("        ! anchor {} --> {}: point number not found".format(cn, pn))
             # Anchor-pair distance check: the spacing between two anchors is the
-            # same in both projects (rigid invariant), so a big difference means a
-            # wrong point.  Flag well above the dedup tolerance so ordinary anchor
-            # imprecision (a few cm) doesn't cry wolf.
-            mismatchCm = max(20.0, 5.0 * tolCm)
+            # same in both projects (rigid invariant).  Each anchor is good to ~the
+            # match tolerance, and a distance is the difference of two of them, so
+            # noise alone can reach ~2x tolerance; beyond that, suspect a wrong
+            # point.  (Non-blocking -- stitching proceeds regardless.)
+            mismatchCm = 2.0 * tolCm
             for dc in info.get('dist_checks', []):
                 bad = abs(dc['diff']) > mismatchCm
                 mapLines.append(
                     "        {} {}#{}~#{} = {:.1f} cm  vs  {}#{}~#{} = {:.1f} cm   diff {:+.1f} cm".format(
-                        "WRONG POINT?" if bad else "ok          ",
+                        "MISMATCH" if bad else "ok      ",
                         ctag, dc['child'][0], dc['child'][1], dc['child_dist'],
                         ptag, dc['parent'][0], dc['parent'][1], dc['parent_dist'],
                         dc['diff']))
