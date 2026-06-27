@@ -33,16 +33,6 @@ _STITCH_CMD_ID = 'leica_stitch_projects_id'
 _STITCH_INPUT_TOLERANCE = 'stitchToleranceInputId'
 _STITCH_INPUT_SHOW_LABELS = 'stitchShowLabelsInputId'
 _STITCH_INPUT_NORMALIZE = 'stitchNormalizeInputId'
-_STITCH_INPUT_ALL = 'stitchAllProjectsInputId'
-
-def _stitch_proj_input_id(i):
-    """Command-input id for the i-th project's include checkbox."""
-    return 'stitchProj_{}'.format(i)
-
-# Set by the Stitch dialog (folder is chosen up front so its projects can be
-# listed as checkboxes); read back by the execute handler.
-_stitchParentFolder = None
-_stitchProjectFolders = []
 
 # Default point-match tolerance (cm).  Overlap count is handled automatically.
 _STITCH_DEFAULT_TOLERANCE_CM = 3.0
@@ -434,29 +424,10 @@ def importLeicaFile(design):
 # Stitch Leica Projects: combine several project folders into one point cloud.
 # ---------------------------------------------------------------------------
 
-# List the immediate subfolders that contain a Leica CSV (without parsing them),
-# in chronological (name-sorted) order.  Used to populate the project checkboxes.
-def scanProjectFolders(parentFolder):
-    folders = []
-    try:
-        for entry in sorted(os.listdir(parentFolder)):
-            full = os.path.join(parentFolder, entry)
-            if not os.path.isdir(full):
-                continue
-            for fname in sorted(os.listdir(full)):
-                if fname.lower().endswith('.csv') and leica.looksLikeLeicaFile(os.path.join(full, fname)):
-                    folders.append(full)
-                    break
-    except Exception:
-        pass
-    return folders
-
-
 # Find each immediate subfolder's Leica CSV and parse it.  Returns
 # (projects, skippedFolders) where projects = [{'name': folderPath, 'points':[...]}].
-# includeFolders, if given, restricts loading to those folder paths (the user's
-# checkbox selection), so projects can be omitted to debug a stitch.
-def loadLeicaProjects(parentFolder, includeFolders=None):
+# The parent-child map decides which of these are actually used.
+def loadLeicaProjects(parentFolder):
     projects = []
     skipped = []
 
@@ -465,10 +436,6 @@ def loadLeicaProjects(parentFolder, includeFolders=None):
         full = os.path.join(parentFolder, entry)
         if os.path.isdir(full):
             subdirs.append(full)
-
-    if includeFolders is not None:
-        wanted = set(os.path.normcase(os.path.abspath(f)) for f in includeFolders)
-        subdirs = [d for d in subdirs if os.path.normcase(os.path.abspath(d)) in wanted]
 
     for folder in subdirs:
         csvPath = None
@@ -605,58 +572,76 @@ def writeMergedCSV(path, mergedPoints):
 
 # Main stitch routine: load projects, place via the parent-child map, de-dupe,
 # write CSV, import.
-def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
-                        includeFolders=None):
+def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True):
     global _labelGroups
 
-    (projects, skipped) = loadLeicaProjects(parentFolder, includeFolders=includeFolders)
+    (allProjects, skipped) = loadLeicaProjects(parentFolder)
 
-    if len(projects) < 1:
+    if len(allProjects) < 1:
         _ui.messageBox("No project folders with Leica CSVs found under:\n{}".format(parentFolder))
         return
+
+    # Project alignment comes from the manual parent-child map (operator-verified
+    # anchors), which also decides WHICH projects are included: folders not named
+    # in the map are ignored.  A single project needs no map -- it is its own root.
+    mapPath = os.path.join(parentFolder, _PARENT_CHILD_MAP_NAME)
+    mapMode = os.path.isfile(mapPath)
+    mapErrors = []
+    ignored = []
+
+    if not mapMode:
+        if len(allProjects) > 1:
+            _ui.messageBox(
+                "No '{}' found in:\n{}\n\nStitching multiple projects needs a parent-child "
+                "map (a root, 'PC child --> parent' links, and 'A childPoint parentPoint' "
+                "anchors). Add one, or keep a single project per folder.".format(
+                    _PARENT_CHILD_MAP_NAME, parentFolder))
+            return
+        spec = None
+        projects = allProjects
+    else:
+        spec, mapErrors = parseParentChildMap(mapPath)
+        # Tags the map refers to (root + every parent/child).
+        mapTags = set()
+        if spec:
+            if spec.get('root'):
+                mapTags.add(spec['root'])
+            for e in spec['edges']:
+                mapTags.add(e['child'])
+                mapTags.add(e['parent'])
+        allTags = stitch.assign_unique_tags([p['name'] for p in allProjects], 'MMSS')
+        projects = [p for p in allProjects if allTags[p['name']] in mapTags]
+        ignored = [p for p in allProjects if allTags[p['name']] not in mapTags]
+        # Complain about map entries with no matching folder.
+        present = set(allTags[p['name']] for p in projects)
+        for t in sorted(mapTags):
+            if t not in present:
+                mapErrors.append('map names "{}" but no matching project folder was found'.format(t))
+        if not projects:
+            _ui.messageBox("The parent-child map names no projects that exist under:\n{}".format(parentFolder))
+            return
 
     folderNames = [p['name'] for p in projects]
     tags = stitch.assign_unique_tags(folderNames, 'MMSS')
 
     progressDialog = _ui.createProgressDialog()
     progressDialog.show('Stitching Leica Projects',
-                        'Matching {} projects...'.format(len(projects)),
+                        'Placing {} projects...'.format(len(projects)),
                         0, len(projects), 0)
 
-    # Project alignment comes from the manual parent-child map (operator-verified
-    # anchors).  A single project needs no map -- it is its own root.
-    mapPath = os.path.join(parentFolder, _PARENT_CHILD_MAP_NAME)
-    mapMode = os.path.isfile(mapPath)
-    mapErrors = []
-
-    if not mapMode and len(projects) > 1:
-        progressDialog.hide()
-        _ui.messageBox(
-            "No '{}' found in:\n{}\n\nStitching multiple projects needs a parent-child "
-            "map (a root, 'PC child --> parent' links, and 'A childPoint parentPoint' "
-            "anchors). Add one, or include just a single project.".format(
-                _PARENT_CHILD_MAP_NAME, parentFolder))
-        return
-
     if mapMode:
-        spec, mapErrors = parseParentChildMap(mapPath)
         tagToIdx = {}
         for i, name in enumerate(folderNames):
             tagToIdx.setdefault(tags[name], i)
         rootIdx = tagToIdx.get(spec['root']) if spec else None
         edgeTuples = []
-        if spec:
-            for e in spec['edges']:
-                ci = tagToIdx.get(e['child'])
-                pi = tagToIdx.get(e['parent'])
-                if ci is None:
-                    mapErrors.append('child "{}" not found/included'.format(e['child']))
-                elif pi is None:
-                    mapErrors.append('parent "{}" not found/included'.format(e['parent']))
-                else:
-                    edgeTuples.append((ci, pi, e['anchors']))
+        for e in (spec['edges'] if spec else []):
+            ci = tagToIdx.get(e['child'])
+            pi = tagToIdx.get(e['parent'])
+            if ci is not None and pi is not None:       # missing ones already reported
+                edgeTuples.append((ci, pi, e['anchors']))
         if rootIdx is None:
-            mapErrors.append('root "{}" not found/included'.format(spec['root'] if spec else '?'))
+            mapErrors.append('root "{}" not found among the project folders'.format(spec['root'] if spec else '?'))
         result = stitch.stitch_from_map(projects, rootIdx if rootIdx is not None else -1,
                                         edgeTuples, tolCm)
     else:
@@ -694,6 +679,10 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
     paramLines.append("   Projects included ({}):".format(len(projects)))
     for p in projects:
         paramLines.append("      - {}".format(os.path.basename(p['name'])))
+    if ignored:
+        paramLines.append("   Ignored (not in map) ({}):".format(len(ignored)))
+        for p in ignored:
+            paramLines.append("      - {}".format(os.path.basename(p['name'])))
     paramLines.append("")
 
     # Parent-child map link quality (so weak/failed links are obvious).
@@ -864,29 +853,15 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
     showCopyableText("\n".join(lines))
 
 
-# Builds the Stitch Projects dialog (min overlap, tolerance, labels) then runs it.
+# Builds the Stitch Projects dialog (tolerance, labels, origin).  Which projects
+# are included is decided by the parent-child map, not the dialog.
 class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
     def __init__(self):
         super().__init__()
     def notify(self, args):
         try:
-            global _stitchParentFolder, _stitchProjectFolders
             cmd = adsk.core.Command.cast(args.command)
             inputs = cmd.commandInputs
-
-            # Choose the parent folder up front, so its projects can be listed as
-            # checkboxes the user can selectively omit (useful for debugging which
-            # project is throwing the stitch off).
-            folderDialog = _ui.createFolderDialog()
-            folderDialog.title = 'Select parent folder containing Leica project subfolders'
-            if folderDialog.showDialog() != adsk.core.DialogResults.DialogOK:
-                _stitchParentFolder = None
-                _stitchProjectFolders = []
-                inputs.addTextBoxCommandInput(
-                    'stitch_info', '', 'No folder selected. Cancel and re-run the command.', 2, True)
-                return
-            _stitchParentFolder = folderDialog.folder
-            _stitchProjectFolders = scanProjectFolders(_stitchParentFolder)
 
             # Match tolerance: points within this distance are treated as the same
             # point -- it collapses accidental double captures within a project and
@@ -900,52 +875,15 @@ class StitchCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 
             inputs.addBoolValueInput(_STITCH_INPUT_NORMALIZE, 'Lowest Point At Origin (Z >= 0)', True, '', True)
 
-            # Project selection: an "All" toggle plus one checkbox per project.
-            if _stitchProjectFolders:
-                inputs.addTextBoxCommandInput(
-                    'stitch_projects_label', '',
-                    '<b>Projects to include</b> (uncheck to omit):', 1, True)
-                inputs.addBoolValueInput(_STITCH_INPUT_ALL, 'All', True, '', True)
-                for i, folder in enumerate(_stitchProjectFolders):
-                    inputs.addBoolValueInput(
-                        _stitch_proj_input_id(i), os.path.basename(folder), True, '', True)
-            else:
-                inputs.addTextBoxCommandInput(
-                    'stitch_info', '',
-                    'No project subfolders with a Leica CSV were found under the selected folder.',
-                    2, True)
+            inputs.addTextBoxCommandInput(
+                'stitch_info', '',
+                'Pick a parent folder of project subfolders. Projects are aligned using '
+                "parent-child-map.txt in that folder; folders not named in the map are "
+                'ignored, and a map entry with no folder is reported.', 3, True)
 
             onExecute = StitchCommandExecuteHandler()
             cmd.execute.add(onExecute)
             _handlers.append(onExecute)
-
-            onChanged = StitchInputChangedHandler()
-            cmd.inputChanged.add(onChanged)
-            _handlers.append(onChanged)
-        except:
-            if _ui:
-                _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
-
-
-# Keeps the "All" checkbox and the per-project checkboxes in sync.
-class StitchInputChangedHandler(adsk.core.InputChangedEventHandler):
-    def __init__(self):
-        super().__init__()
-    def notify(self, args):
-        try:
-            changed = args.input
-            inputs = args.inputs
-            projIds = [_stitch_proj_input_id(i) for i in range(len(_stitchProjectFolders))]
-            allInput = inputs.itemById(_STITCH_INPUT_ALL)
-            if changed.id == _STITCH_INPUT_ALL and allInput is not None:
-                for pid in projIds:                     # All -> every project
-                    ci = inputs.itemById(pid)
-                    if ci is not None:
-                        ci.value = allInput.value
-            elif changed.id in projIds and allInput is not None:
-                states = [inputs.itemById(pid).value for pid in projIds if inputs.itemById(pid)]
-                if states:                              # All reflects "every project on"
-                    allInput.value = all(states)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
@@ -961,28 +899,17 @@ class StitchCommandExecuteHandler(adsk.core.CommandEventHandler):
                 _ui.messageBox('No active Fusion design.')
                 return
 
-            # Folder was chosen when the dialog opened.  If it was cancelled or had
-            # no projects, there is nothing to do.
-            if not _stitchParentFolder or not _stitchProjectFolders:
-                return
-
             inputs = args.command.commandInputs
             tolCm = inputs.itemById(_STITCH_INPUT_TOLERANCE).value     # internal unit is cm
             showLabels = inputs.itemById(_STITCH_INPUT_SHOW_LABELS).value
             normalize = inputs.itemById(_STITCH_INPUT_NORMALIZE).value
 
-            # Only the checked projects.
-            selected = []
-            for i, folder in enumerate(_stitchProjectFolders):
-                ci = inputs.itemById(_stitch_proj_input_id(i))
-                if ci is None or ci.value:
-                    selected.append(folder)
-            if not selected:
-                _ui.messageBox('No projects selected to stitch.')
+            folderDialog = _ui.createFolderDialog()
+            folderDialog.title = 'Select parent folder containing Leica project subfolders'
+            if folderDialog.showDialog() != adsk.core.DialogResults.DialogOK:
                 return
 
-            stitchLeicaProjects(design, _stitchParentFolder, tolCm, showLabels, normalize,
-                                includeFolders=selected)
+            stitchLeicaProjects(design, folderDialog.folder, tolCm, showLabels, normalize)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
