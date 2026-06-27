@@ -604,6 +604,34 @@ def _global_transforms(n, edges, root=0):
     connected = len(visited) == n
     return transforms, used_edges, connected
 
+def dedup_within_project(points, tol):
+    """
+    Collapse points within tol of an EARLIER point in the SAME project -- i.e.
+    accidental duplicate shots of one spot.  (The operator never intentionally
+    captures two points closer than the match tolerance, so anything that close is
+    a duplicate.)  Removing them before matching stops a duplicate from being
+    counted as a second distinct shared point, which could otherwise make a
+    degenerate 2-point overlap look like a valid 3-point one.
+
+    Returns (kept, removed): kept preserves order; removed is a list of
+    (kept_point, dropped_point) pairs for the report.
+    """
+    kept = []
+    removed = []
+    for p in points:
+        pt = (p['x'], p['y'], p['z'])
+        dup_of = None
+        for kp in kept:
+            if _dist(pt, (kp['x'], kp['y'], kp['z'])) <= tol:
+                dup_of = kp
+                break
+        if dup_of is None:
+            kept.append(p)
+        else:
+            removed.append((dup_of, p))
+    return kept, removed
+
+
 def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=True, max_tilt_deg=5.0,
                     min_baseline=None, min_triple_sep=None, anchor_count=None):
     """
@@ -625,6 +653,20 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
                         {'num','x','y','z','meta','project','pindex'}
     """
     n = len(projects)
+
+    # Pre-pass: collapse accidental duplicate shots within each project, so a
+    # duplicate can't be matched as a second distinct shared point.  Everything
+    # downstream (matching, transforms, output) uses the cleaned points.
+    within_dups = []
+    cleaned = []
+    for proj in projects:
+        kept, removed = dedup_within_project(proj['points'], tol)
+        cp = dict(proj)
+        cp['points'] = kept
+        cleaned.append(cp)
+        within_dups.append(removed)
+    projects = cleaned
+
     edges = build_adjacency(projects, tol, min_overlap, max_tilt_deg=max_tilt_deg,
                             min_baseline=min_baseline, min_triple_sep=min_triple_sep,
                             anchor_count=anchor_count)
@@ -684,7 +726,8 @@ def stitch_projects(projects, tol, min_overlap=3, root=None, allow_two_point=Tru
     return {'root': root, 'transforms': transforms, 'edges': edges,
             'used_edges': used_edges, 'components': connected_components(n, edges),
             'unmatched': unmatched, 'connected': connected,
-            'two_point_edges': two_point_edges, 'global_points': global_points}
+            'two_point_edges': two_point_edges, 'global_points': global_points,
+            'within_dups': within_dups, 'projects': projects}
 
 
 # ----------------------------------------------------------------------------
@@ -739,7 +782,8 @@ def assign_unique_tags(folder_names, mode='MMSS'):
     return tags
 
 
-def build_match_report(projects, tags, merged, unmatched=None, two_point_edges=None):
+def build_match_report(projects, tags, merged, unmatched=None, two_point_edges=None,
+                       within_dups=None):
     """
     Build a human-readable text report of the stitch.
 
@@ -787,6 +831,18 @@ def build_match_report(projects, tags, merged, unmatched=None, two_point_edges=N
             per[proj]['cleanup'].append((kept, label(d)))
         if not crossSrcs:                       # not a cross-project seam -> a surviving point
             per[proj]['remaining'].append(kept)
+
+    # Duplicate shots removed by the within-project pre-pass (before matching).
+    if within_dups:
+        for idx, p in enumerate(projects):
+            folder = p['name']
+            if folder not in per or idx >= len(within_dups):
+                continue
+            tag = tags.get(folder, '?')
+            for (keptPt, dropPt) in within_dups[idx]:
+                k = tag + '_' + (str(keptPt['num']) if keptPt.get('num') else '?')
+                d = tag + '_' + (str(dropPt['num']) if dropPt.get('num') else '?')
+                per[folder]['cleanup'].append((k, d))
 
     lines = ['Stitch match report', '=' * 40, '']
 

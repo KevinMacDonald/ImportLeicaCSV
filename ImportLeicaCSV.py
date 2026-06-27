@@ -618,12 +618,30 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
     except Exception:
         csvWritten = False
 
+    # Parameters this run used -- prepended to BOTH the on-disk report and the
+    # results dialog so either is self-describing.
+    paramLines = []
+    paramLines.append("=== Run parameters ===")
+    paramLines.append("   Match tolerance:    {:.2f} cm".format(tolCm))
+    paramLines.append("   Max anchor points:  {}".format(
+        "{} (match on first {} pts/project)".format(anchorN, anchorN) if anchorN else "all points"))
+    paramLines.append("   Min anchor spacing: {}".format(
+        "{:.0f} cm (triple filter on)".format(tripleSep) if tripleSep else "off"))
+    paramLines.append("   Show labels:        {}".format(bool(showLabels)))
+    paramLines.append("   Lowest pt at origin: {}".format(bool(normalize)))
+    paramLines.append("   Projects included ({}):".format(len(projects)))
+    for p in projects:
+        paramLines.append("      - {}".format(os.path.basename(p['name'])))
+    paramLines.append("")
+
     # Write the human-readable match report next to the CSV.
     outReport = os.path.join(parentFolder, 'stitched_report.txt')
     reportWritten = True
     try:
         reportText = stitch.build_match_report(projects, tags, merged, result['unmatched'],
-                                               result['two_point_edges'])
+                                               result['two_point_edges'],
+                                               within_dups=result.get('within_dups'))
+        reportText = "\n".join(paramLines) + "\n" + reportText
         with open(outReport, 'w') as rf:
             rf.write(reportText)
     except Exception:
@@ -657,35 +675,20 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True,
         _labelGroups.append(cgGroup)
         _app.activeViewport.refresh()
 
-    # Build the report.  Lead with the parameters this run used, so a saved or
-    # pasted report is self-describing.
-    lines = []
-    lines.append("=== Run parameters ===")
-    lines.append("   Match tolerance:    {:.2f} cm".format(tolCm))
-    lines.append("   Max anchor points:  {}".format(
-        "{} (match on first {} pts/project)".format(anchorN, anchorN) if anchorN else "all points"))
-    lines.append("   Min anchor spacing: {}".format(
-        "{:.0f} cm (triple filter on)".format(tripleSep) if tripleSep else "off"))
-    lines.append("   Show labels:        {}".format(bool(showLabels)))
-    lines.append("   Lowest pt at origin: {}".format(bool(normalize)))
-    lines.append("   Projects included ({}):".format(len(projects)))
-    for p in projects:
-        lines.append("      - {}".format(os.path.basename(p['name'])))
-    lines.append("")
+    # Build the results dialog text, leading with the same run parameters.
+    lines = list(paramLines)
 
+    rawMeasured = sum(len(p['points']) for p in projects)
+    dupCount = sum(len(d) for d in result.get('within_dups', []))
     lines.append("Stitched {} of {} project(s) into '{}'.".format(
         len(projects) - len(result['unmatched']), len(projects), theSketch.name))
     lines.append("Merged to {} unique point(s) from {} measured point(s).".format(
-        len(merged), len(result['global_points']) + sum(len(projects[i]['points']) for i in result['unmatched'])))
+        len(merged), rawMeasured))
     lines.append("Root project: {}".format(stitch.project_tag(folderNames[result['root']], 'MMSS')))
 
-    # Count within-project duplicate shots that were cleaned up.
-    cleanupCount = 0
-    for c in merged:
-        primaryProj = c['sources'][0]['project']
-        cleanupCount += sum(1 for s in c['sources'][1:] if s['project'] == primaryProj)
-    if cleanupCount > 0:
-        lines.append("Cleaned up {} duplicate shot(s) within projects (see report).".format(cleanupCount))
+    if dupCount > 0:
+        lines.append("Removed {} duplicate shot(s) within projects before matching "
+                     "(see report).".format(dupCount))
 
     # Per-link quality.  Vertical tilt should be ~0 deg if every capture was
     # leveled (shared gravity-vertical) -- a good check on that assumption.

@@ -34,6 +34,7 @@ EXPECT = {
     'orphans': 0,
     'measured': 223,
     'merged': 202,
+    'within_dups': 4,   # accidental duplicate shots removed pre-matching
 }
 
 
@@ -97,6 +98,10 @@ def main():
     measured = sum(len(p['points']) for p in projects)
     check(measured == EXPECT['measured'], 'measured {} != {}'.format(measured, EXPECT['measured']))
     check(len(merged) == EXPECT['merged'], 'merged {} != {}'.format(len(merged), EXPECT['merged']))
+
+    withinDups = sum(len(d) for d in result.get('within_dups', []))
+    check(withinDups == EXPECT['within_dups'],
+          'within-project dups {} != {}'.format(withinDups, EXPECT['within_dups']))
 
     if failures:
         print('FAIL:')
