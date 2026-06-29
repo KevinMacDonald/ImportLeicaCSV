@@ -504,9 +504,10 @@ def parseParentChildMap(path):
     root = None
     edges = []
     names = {}
+    xz_plane = None   # {'tag','p1','p2'}: rotate that project about Z to set orientation
     errors = []
     cur = None        # current edge dict (for A lines)
-    cur_tag = None    # current project tag (for SKETCH_NAME lines)
+    cur_tag = None    # current project tag (for SKETCH_NAME / XZ_PLANE lines)
     try:
         with open(path) as f:
             rawLines = f.readlines()
@@ -517,7 +518,7 @@ def parseParentChildMap(path):
         line = raw.split('//', 1)[0].strip()      # drop comments + surrounding space
         if not line:
             continue
-        # 'SKETCH_NAME: ...' names the most recently introduced project.
+        # Keyword lines that attach to the most recently introduced project.
         keyword, sep, rest = line.partition(':')
         if sep and keyword.strip().upper() == 'SKETCH_NAME':
             nm = rest.strip()
@@ -527,6 +528,15 @@ def parseParentChildMap(path):
                 names[cur_tag] = nm
             else:
                 errors.append('line {}: SKETCH_NAME has no text'.format(i))
+            continue
+        if sep and keyword.strip().upper() == 'XZ_PLANE':
+            toks = rest.split()
+            if cur_tag is None:
+                errors.append('line {}: XZ_PLANE before any R/PC line'.format(i))
+            elif len(toks) >= 2:
+                xz_plane = {'tag': cur_tag, 'p1': toks[0], 'p2': toks[1]}
+            else:
+                errors.append('line {}: XZ_PLANE needs two point numbers'.format(i))
             continue
         parts = line.split()
         head = parts[0].upper()
@@ -560,7 +570,7 @@ def parseParentChildMap(path):
 
     if root is None:
         errors.append('no root line ("R <tag>") found')
-    return {'root': root, 'edges': edges, 'names': names}, errors
+    return {'root': root, 'edges': edges, 'names': names, 'xz_plane': xz_plane}, errors
 
 
 def sketchNameForTag(spec, tag):
