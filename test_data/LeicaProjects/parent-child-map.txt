@@ -1,4 +1,5 @@
 R 56-03 //this is a comment. The root project.
+XZ_PLANE: 7 8 //The root project is rotated from the project origin point around the Z axis to bring these two points onto the XZ_PLANE.  
 SKETCH_NAME: Origin from 41st
 
 PC 32-51 --> 56-03

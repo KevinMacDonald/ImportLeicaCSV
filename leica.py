@@ -323,23 +323,30 @@ def createPointLabels(component, points, labelHeight=None, color=(255, 215, 0)):
     return _drawLabels(component, items, labelHeight, color, colors=colors)
 
 
-def redrawSavedLabels(design, color=(255, 215, 0)):
+def redrawSavedLabels(design, color=(255, 215, 0), component=None):
     """
     Rebuild billboard point-number labels from the metadata saved on the sketch
     points (attribute group ATTRIBUTE_GROUP).  Used to restore labels after a
     document has been reopened, since custom graphics are not saved.
 
-    Labels are drawn in the root component using each point's world-space
-    position, so they line up regardless of which component holds the point.
+    If `component` is given, only that component's points are used and the labels
+    are drawn into it (so a single layer can be rebuilt); otherwise every point is
+    used and the labels go into the root component.  World-space positions are
+    used either way, so they line up.
 
     Returns (labelCount, labelFailureCount, customGraphicsGroup, firstError).
     """
-    rootComp = design.rootComponent
+    target = component if component is not None else design.rootComponent
+    wantName = component.name if component is not None else None
 
     items = []
     for attr in design.findAttributes(ATTRIBUTE_GROUP, 'POINT'):
         try:
             sketchPoint = attr.parent
+            if wantName is not None:
+                # Keep only points that live in the requested component.
+                if sketchPoint.parentSketch.parentComponent.name != wantName:
+                    continue
             geo = sketchPoint.worldGeometry
             items.append((attr.value, geo.x, geo.y, geo.z))
         except Exception:
@@ -356,4 +363,4 @@ def redrawSavedLabels(design, color=(255, 215, 0)):
     tagColor = {tag: project_label_color(i) for i, tag in enumerate(tags)}
     colors = [tagColor[text.split('_', 1)[0]] for (text, _x, _y, _z) in items]
 
-    return _drawLabels(rootComp, items, None, color, colors=colors)
+    return _drawLabels(target, items, None, color, colors=colors)

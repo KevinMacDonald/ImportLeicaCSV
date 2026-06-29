@@ -220,9 +220,12 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             cmd = adsk.core.Command.cast(args.command)
             design = adsk.fusion.Design.cast(_app.activeProduct)
 
-            # Find the actual label graphics in the document (reload-proof).
+            # Operate on the ACTIVE component only, so labels can be toggled per
+            # layer.  Activate a project's component first (double-click it in the
+            # browser); at the top level there are no labels to toggle.
+            activeComp = design.activeComponent if design else None
             groups = []
-            for g in allLabelGroups(design):
+            for g in componentLabelGroups(activeComp):
                 try:
                     _ = g.isVisible      # raises if no longer valid
                     groups.append(g)
@@ -248,8 +251,9 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             elif design is None:
                 pass
             else:
-                # No labels -> rebuild them from the saved point metadata.
-                (count, failures, cgGroup, labelError) = leica.redrawSavedLabels(design)
+                # No labels in the active component -> rebuild from its saved points.
+                (count, failures, cgGroup, labelError) = leica.redrawSavedLabels(
+                    design, component=activeComp)
                 if not (count == 0 and cgGroup is None):
                     _app.activeViewport.refresh()
                     # Surface only genuine errors; the action itself is silent.
@@ -275,6 +279,21 @@ def allLabelGroups(design):
             cg = comps.item(ci).customGraphicsGroups
             for gi in range(cg.count):
                 groups.append(cg.item(gi))
+    except Exception:
+        pass
+    return groups
+
+
+# Label (custom-graphics) groups belonging to ONE component -- used so Toggle
+# Labels can act on just the active layer's component.
+def componentLabelGroups(component):
+    groups = []
+    if component is None:
+        return groups
+    try:
+        cg = component.customGraphicsGroups
+        for gi in range(cg.count):
+            groups.append(cg.item(gi))
     except Exception:
         pass
     return groups
@@ -787,14 +806,28 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     except Exception:
         reportWritten = False
 
-    # One sketch per project (a human-readable, toggleable layer).  An existing
-    # sketch of the same name is left untouched, so new projects can be added
-    # incrementally without disturbing references to existing points.  Labels are
-    # session-only cosmetics, so we always (re)draw them for every project.
+    # One COMPONENT per project (named by the abbreviation), each holding a sketch
+    # (named '<tag> <SKETCH_NAME>') of that project's points, plus its labels.
+    # Putting the points and labels inside the component lets its browser
+    # light-bulb hide both together.  An existing component (by name) is left
+    # untouched, so new projects can be added incrementally without disturbing
+    # references.  Labels are session-only, so they are (re)drawn each run.
     clearLabels(design)
     deleteGeneratedSketches(design)   # removes only the legacy single merged sketch
 
-    targetComp = design.activeComponent
+    rootComp = design.rootComponent
+    identity = adsk.core.Matrix3D.create()
+
+    def _componentByName(name):
+        comps = design.allComponents
+        for ci in range(comps.count):
+            try:
+                c = comps.item(ci)
+                if c.name == name:
+                    return c
+            except Exception:
+                pass
+        return None
 
     # Group the merged points by their (primary) project tag, in capture order.
     byTag = {}
@@ -810,31 +843,33 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
             orderedTags.append(t)
 
     importProgress = _ui.createProgressDialog()
-    importProgress.show('Creating Stitched Points', 'Sketch %v of %m', 0, len(orderedTags), 0)
+    importProgress.show('Creating Stitched Points', 'Project %v of %m', 0, len(orderedTags), 0)
 
     createdSketches = []
     skippedSketches = []
     labelError = None
     cancelled = False
     for ti, tag in enumerate(orderedTags):
-        sketchName = sketchNameForTag(spec, tag)
         pts = byTag[tag]
-        existing = targetComp.sketches.itemByName(sketchName)
-        if existing is not None:
-            skippedSketches.append(sketchName)          # leave it (and its references) as-is
-        else:
-            sk = targetComp.sketches.add(targetComp.xYConstructionPlane)
-            sk.name = sketchName
+        comp = _componentByName(tag)
+        if comp is None:
+            occ = rootComp.occurrences.addNewComponent(identity)   # identity => world frame
+            comp = occ.component
+            comp.name = tag
+            sk = comp.sketches.add(comp.xYConstructionPlane)
+            sk.name = sketchNameForTag(spec, tag)
             sk.is3D = True
             sk.isComputeDeferred = True
             sk.areProfilesShown = False
             (_created, cancelled) = leica.createSketchEntities(sk, pts)
             sk.isComputeDeferred = False
             sk.areProfilesShown = False
-            createdSketches.append(sketchName)
-        # Labels (custom graphics) are redrawn for every project, included or skipped.
+            createdSketches.append(comp.name)
+        else:
+            skippedSketches.append(comp.name)           # leave it (and its references) as-is
+        # Labels live in the project's component, so they hide/show with it.
         if showLabels:
-            (_lc, _lf, cgGroup, le) = leica.createPointLabels(targetComp, pts)
+            (_lc, _lf, cgGroup, le) = leica.createPointLabels(comp, pts)
             _labelGroups.append(cgGroup)
             if le and not labelError:
                 labelError = le
@@ -855,9 +890,9 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     if 0 <= rootIdxR < len(folderNames):
         lines.append("Root project: {}".format(stitch.project_tag(folderNames[rootIdxR], 'MMSS')))
     if createdSketches:
-        lines.append("Created sketch(es): " + ", ".join(createdSketches))
+        lines.append("Created component(s): " + ", ".join(createdSketches))
     if skippedSketches:
-        lines.append("Skipped existing sketch(es), left as-is: " + ", ".join(skippedSketches))
+        lines.append("Skipped existing component(s), left as-is: " + ", ".join(skippedSketches))
 
     # Per-link quality.  Vertical tilt should be ~0 deg if every capture was
     # leveled (shared gravity-vertical) -- a good check on that assumption.
