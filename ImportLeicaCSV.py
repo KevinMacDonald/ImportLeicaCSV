@@ -472,11 +472,17 @@ def parseParentChildMap(path):
         A <child-point> <parent-point>    (one per shared anchor; attaches to the
                                            most recent parent-child line)
 
-    Tags are the project MM-SS tags.  Returns (spec, errors) where
-    spec = {'root': tag, 'edges': [{'child','parent','anchors':[(cNum,pNum)...]}]}.
+    An optional sketch name may follow a '|' on an R or PC line; it names the
+    project introduced on that line (the human-readable layer name), e.g.
+        R 56-03 | Living Room
+        PC 32-51 --> 56-03 | Kitchen
+
+    Tags are the project MM-SS tags.  Returns (spec, errors) where spec =
+    {'root': tag, 'edges': [{'child','parent','anchors':[...]}], 'names': {tag: name}}.
     """
     root = None
     edges = []
+    names = {}
     errors = []
     cur = None
     try:
@@ -489,11 +495,19 @@ def parseParentChildMap(path):
         line = raw.split('//', 1)[0].strip()      # drop comments + surrounding space
         if not line:
             continue
+        # An optional '| Name' (may contain spaces) trails the structural part.
+        name = None
+        if '|' in line:
+            line, _, name = line.partition('|')
+            line = line.strip()
+            name = name.strip() or None
         parts = line.split()
         head = parts[0].upper()
         if head == 'R':
             if len(parts) >= 2:
                 root = parts[1]
+                if name:
+                    names[parts[1]] = name
             else:
                 errors.append('line {}: "R" needs a project tag'.format(i))
             cur = None
@@ -511,6 +525,8 @@ def parseParentChildMap(path):
             if child and parent:
                 cur = {'child': child, 'parent': parent, 'anchors': []}
                 edges.append(cur)
+                if name:
+                    names[child] = name
             else:
                 errors.append('line {}: malformed parent-child line: {}'.format(i, line))
                 cur = None
@@ -519,7 +535,15 @@ def parseParentChildMap(path):
 
     if root is None:
         errors.append('no root line ("R <tag>") found')
-    return {'root': root, 'edges': edges}, errors
+    return {'root': root, 'edges': edges, 'names': names}, errors
+
+
+def sketchNameForTag(spec, tag):
+    """Human-readable sketch (layer) name for a project tag: the map name if
+    given, else a stable fallback.  Isolated so the map's naming syntax can change
+    in one place."""
+    nm = (spec.get('names') if spec else None) or {}
+    return nm.get(tag) or ('Leica ' + tag)
 
 
 # Build the merged/labelled point list from the stitch + dedupe results.
@@ -547,7 +571,7 @@ def buildMergedPoints(merged, tags, tagColors=None):
         meta['SourceTags'] = ';'.join(sourceTags)
         meta['MergeCount'] = str(m['count'])
 
-        point = {'num': label, 'x': m['x'], 'y': m['y'], 'z': m['z'], 'meta': meta}
+        point = {'num': label, 'x': m['x'], 'y': m['y'], 'z': m['z'], 'meta': meta, 'tag': tag}
         if tagColors is not None:
             point['color'] = tagColors.get(tag, (255, 215, 0))   # colour by project
         mergedPoints.append(point)
@@ -655,9 +679,19 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     tagColors = {tags[f]: leica.project_label_color(i) for i, f in enumerate(folderNames)}
     mergedPoints = buildMergedPoints(merged, tags, tagColors)
 
-    # Optionally move the lowest point to the origin so all Z >= 0.
+    # Optionally move the origin to the ROOT project's lowest point.  Anchoring to
+    # the root (which never changes) keeps coordinates stable as projects are
+    # added incrementally, so existing sketches/references don't move.
     if normalize:
-        stitch.normalize_lowest_origin(mergedPoints)
+        rootIdxN = result.get('root', -1)
+        rootGlobal = [g for g in result['global_points'] if g.get('pindex') == rootIdxN]
+        if rootGlobal:
+            ref = min(rootGlobal, key=lambda p: p['z'])
+            sx, sy, sz = ref['x'], ref['y'], ref['z']
+            for p in mergedPoints:
+                p['x'] -= sx
+                p['y'] -= sy
+                p['z'] -= sz
 
     # Write the merged CSV next to the projects.
     outCsv = os.path.join(parentFolder, 'stitched_points.csv')
@@ -675,7 +709,7 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
         "parent-child map (manual anchors)" if mapMode else "single project (root)"))
     paramLines.append("   Match tolerance:    {:.2f} cm  (dedupe double captures / merge shared points)".format(tolCm))
     paramLines.append("   Show labels:        {}".format(bool(showLabels)))
-    paramLines.append("   Lowest pt at origin: {}".format(bool(normalize)))
+    paramLines.append("   Origin at root's lowest pt: {}".format(bool(normalize)))
     paramLines.append("   Projects included ({}):".format(len(projects)))
     for p in projects:
         paramLines.append("      - {}".format(os.path.basename(p['name'])))
@@ -746,50 +780,77 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     except Exception:
         reportWritten = False
 
-    # Import the stitched cloud into the active component.  First clear out any
-    # prior result from this add-in (old labels AND the old sketches/points that
-    # rebuild them), so a re-import replaces rather than accumulates.
+    # One sketch per project (a human-readable, toggleable layer).  An existing
+    # sketch of the same name is left untouched, so new projects can be added
+    # incrementally without disturbing references to existing points.  Labels are
+    # session-only cosmetics, so we always (re)draw them for every project.
     clearLabels(design)
-    deleteGeneratedSketches(design)
+    deleteGeneratedSketches(design)   # removes only the legacy single merged sketch
 
     targetComp = design.activeComponent
-    theSketch = targetComp.sketches.add(targetComp.xYConstructionPlane)
-    theSketch.name = "Stitched Leica Points - " + theSketch.name
-    theSketch.is3D = True
+
+    # Group the merged points by their (primary) project tag, in capture order.
+    byTag = {}
+    for p in mergedPoints:
+        byTag.setdefault(p.get('tag', 'proj'), []).append(p)
+    orderedTags = []
+    for name in folderNames:
+        t = tags[name]
+        if t in byTag and t not in orderedTags:
+            orderedTags.append(t)
+    for t in byTag:                                   # any stragglers
+        if t not in orderedTags:
+            orderedTags.append(t)
 
     importProgress = _ui.createProgressDialog()
-    importProgress.isCancelButtonShown = True
-    importProgress.show('Creating Stitched Points', 'Creating %v of %m (%p)', 0, len(mergedPoints), 1)
+    importProgress.show('Creating Stitched Points', 'Sketch %v of %m', 0, len(orderedTags), 0)
 
-    theSketch.isComputeDeferred = True
-    theSketch.areProfilesShown = False
-    (created, cancelled) = leica.createSketchEntities(theSketch, mergedPoints, progressDialog=importProgress)
-    theSketch.isComputeDeferred = False
-    theSketch.areProfilesShown = False
-    importProgress.hide()
-
+    createdSketches = []
+    skippedSketches = []
     labelError = None
-    if showLabels and not cancelled:
-        (_lc, _lf, cgGroup, labelError) = leica.createPointLabels(targetComp, mergedPoints)
-        _labelGroups.append(cgGroup)
+    cancelled = False
+    for ti, tag in enumerate(orderedTags):
+        sketchName = sketchNameForTag(spec, tag)
+        pts = byTag[tag]
+        existing = targetComp.sketches.itemByName(sketchName)
+        if existing is not None:
+            skippedSketches.append(sketchName)          # leave it (and its references) as-is
+        else:
+            sk = targetComp.sketches.add(targetComp.xYConstructionPlane)
+            sk.name = sketchName
+            sk.is3D = True
+            sk.isComputeDeferred = True
+            sk.areProfilesShown = False
+            (_created, cancelled) = leica.createSketchEntities(sk, pts)
+            sk.isComputeDeferred = False
+            sk.areProfilesShown = False
+            createdSketches.append(sketchName)
+        # Labels (custom graphics) are redrawn for every project, included or skipped.
+        if showLabels:
+            (_lc, _lf, cgGroup, le) = leica.createPointLabels(targetComp, pts)
+            _labelGroups.append(cgGroup)
+            if le and not labelError:
+                labelError = le
+        importProgress.progressValue = ti + 1
+        if cancelled:
+            break
+    importProgress.hide()
+    if showLabels:
         _app.activeViewport.refresh()
 
     # Build the results dialog text, leading with the same run parameters.
     lines = list(paramLines + mapLines)
 
     rawMeasured = sum(len(p['points']) for p in projects)
-    dupCount = sum(len(d) for d in result.get('within_dups', []))
-    lines.append("Stitched {} of {} project(s) into '{}'.".format(
-        len(projects) - len(result['unmatched']), len(projects), theSketch.name))
-    lines.append("Merged to {} unique point(s) from {} measured point(s).".format(
-        len(merged), rawMeasured))
+    lines.append("Placed {} of {} project(s); {} point(s) ({} measured).".format(
+        len(projects) - len(result['unmatched']), len(projects), len(merged), rawMeasured))
     rootIdxR = result.get('root', -1)
     if 0 <= rootIdxR < len(folderNames):
         lines.append("Root project: {}".format(stitch.project_tag(folderNames[rootIdxR], 'MMSS')))
-
-    if dupCount > 0:
-        lines.append("Removed {} duplicate shot(s) within projects before matching "
-                     "(see report).".format(dupCount))
+    if createdSketches:
+        lines.append("Created sketch(es): " + ", ".join(createdSketches))
+    if skippedSketches:
+        lines.append("Skipped existing sketch(es), left as-is: " + ", ".join(skippedSketches))
 
     # Per-link quality.  Vertical tilt should be ~0 deg if every capture was
     # leveled (shared gravity-vertical) -- a good check on that assumption.
