@@ -607,7 +607,8 @@ def buildMergedPoints(merged, tags, tagColors=None):
         meta['SourceTags'] = ';'.join(sourceTags)
         meta['MergeCount'] = str(m['count'])
 
-        point = {'num': label, 'x': m['x'], 'y': m['y'], 'z': m['z'], 'meta': meta, 'tag': tag}
+        point = {'num': label, 'pnum': num, 'x': m['x'], 'y': m['y'], 'z': m['z'],
+                 'meta': meta, 'tag': tag}
         if tagColors is not None:
             point['color'] = tagColors.get(tag, (255, 215, 0))   # colour by project
         mergedPoints.append(point)
@@ -717,20 +718,23 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
 
     rootIdxN = result.get('root', -1)
     rootGlobal = [g for g in result['global_points'] if g.get('pindex') == rootIdxN]
-    rootByNum = {str(g['num']): g for g in rootGlobal}
 
     # XZ_PLANE (root only): a small yaw about the Z axis through the origin so the
     # chosen baseline sets the +X direction.  PURE rotation -- the origin is fixed,
     # so the two baseline points end up with EQUAL Y (parallel to X), not Y = 0.
+    # Compute the angle from the MERGED points actually imported (one of them may
+    # be a shared anchor averaged a few mm from the raw reading); using the merged
+    # positions makes those two points come out exactly equal in Y.
     cosT, sinT = 1.0, 0.0
     xz = spec.get('xz_plane') if spec else None
-    if xz and rootGlobal:
-        rootTag = stitch.project_tag(folderNames[rootIdxN], 'MMSS') if 0 <= rootIdxN < len(folderNames) else None
+    rootTag = stitch.project_tag(folderNames[rootIdxN], 'MMSS') if 0 <= rootIdxN < len(folderNames) else None
+    if xz:
         if xz.get('tag') != rootTag:
             mapErrors.append('XZ_PLANE is only applied on the root project')
         else:
-            a = rootByNum.get(str(xz['p1']))
-            b = rootByNum.get(str(xz['p2']))
+            mergedRoot = {p.get('pnum'): p for p in mergedPoints if p.get('tag') == rootTag}
+            a = mergedRoot.get(str(xz['p1']))
+            b = mergedRoot.get(str(xz['p2']))
             if a and b:
                 # Align the vector point<p2> -> point<p1> (8 -> 7) with +X.
                 theta = -math.atan2(a['y'] - b['y'], a['x'] - b['x'])
