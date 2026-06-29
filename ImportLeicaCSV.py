@@ -472,10 +472,12 @@ def parseParentChildMap(path):
         A <child-point> <parent-point>    (one per shared anchor; attaches to the
                                            most recent parent-child line)
 
-    An optional sketch name may follow a '|' on an R or PC line; it names the
-    project introduced on that line (the human-readable layer name), e.g.
-        R 56-03 | Living Room
-        PC 32-51 --> 56-03 | Kitchen
+    A 'SKETCH_NAME: <text>' line names the project introduced by the most recent
+    R or PC line (the human-readable layer name), e.g.
+        R 56-03
+        SKETCH_NAME: Origin from 41st
+        PC 32-51 --> 56-03
+        SKETCH_NAME: East face from 41st
 
     Tags are the project MM-SS tags.  Returns (spec, errors) where spec =
     {'root': tag, 'edges': [{'child','parent','anchors':[...]}], 'names': {tag: name}}.
@@ -484,7 +486,8 @@ def parseParentChildMap(path):
     edges = []
     names = {}
     errors = []
-    cur = None
+    cur = None        # current edge dict (for A lines)
+    cur_tag = None    # current project tag (for SKETCH_NAME lines)
     try:
         with open(path) as f:
             rawLines = f.readlines()
@@ -495,19 +498,23 @@ def parseParentChildMap(path):
         line = raw.split('//', 1)[0].strip()      # drop comments + surrounding space
         if not line:
             continue
-        # An optional '| Name' (may contain spaces) trails the structural part.
-        name = None
-        if '|' in line:
-            line, _, name = line.partition('|')
-            line = line.strip()
-            name = name.strip() or None
+        # 'SKETCH_NAME: ...' names the most recently introduced project.
+        keyword, sep, rest = line.partition(':')
+        if sep and keyword.strip().upper() == 'SKETCH_NAME':
+            nm = rest.strip()
+            if cur_tag is None:
+                errors.append('line {}: SKETCH_NAME before any R/PC line'.format(i))
+            elif nm:
+                names[cur_tag] = nm
+            else:
+                errors.append('line {}: SKETCH_NAME has no text'.format(i))
+            continue
         parts = line.split()
         head = parts[0].upper()
         if head == 'R':
             if len(parts) >= 2:
                 root = parts[1]
-                if name:
-                    names[parts[1]] = name
+                cur_tag = parts[1]
             else:
                 errors.append('line {}: "R" needs a project tag'.format(i))
             cur = None
@@ -525,8 +532,7 @@ def parseParentChildMap(path):
             if child and parent:
                 cur = {'child': child, 'parent': parent, 'anchors': []}
                 edges.append(cur)
-                if name:
-                    names[child] = name
+                cur_tag = child
             else:
                 errors.append('line {}: malformed parent-child line: {}'.format(i, line))
                 cur = None
@@ -539,11 +545,12 @@ def parseParentChildMap(path):
 
 
 def sketchNameForTag(spec, tag):
-    """Human-readable sketch (layer) name for a project tag: the map name if
-    given, else a stable fallback.  Isolated so the map's naming syntax can change
-    in one place."""
+    """Sketch (layer) name for a project: the tag with its SKETCH_NAME appended
+    (e.g. '56-03 Origin from 41st'), or just the tag when no name was given.
+    Isolated so the map's naming syntax can change in one place."""
     nm = (spec.get('names') if spec else None) or {}
-    return nm.get(tag) or ('Leica ' + tag)
+    name = nm.get(tag)
+    return (tag + ' ' + name) if name else tag
 
 
 # Build the merged/labelled point list from the stitch + dedupe results.
