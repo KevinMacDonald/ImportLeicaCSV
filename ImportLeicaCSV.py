@@ -715,19 +715,47 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     tagColors = {tags[f]: leica.project_label_color(i) for i, f in enumerate(folderNames)}
     mergedPoints = buildMergedPoints(merged, tags, tagColors)
 
-    # Optionally move the origin to the ROOT project's lowest point.  Anchoring to
-    # the root (which never changes) keeps coordinates stable as projects are
-    # added incrementally, so existing sketches/references don't move.
-    if normalize:
-        rootIdxN = result.get('root', -1)
-        rootGlobal = [g for g in result['global_points'] if g.get('pindex') == rootIdxN]
-        if rootGlobal:
-            ref = min(rootGlobal, key=lambda p: p['z'])
-            sx, sy, sz = ref['x'], ref['y'], ref['z']
-            for p in mergedPoints:
-                p['x'] -= sx
-                p['y'] -= sy
-                p['z'] -= sz
+    rootIdxN = result.get('root', -1)
+    rootGlobal = [g for g in result['global_points'] if g.get('pindex') == rootIdxN]
+    rootByNum = {str(g['num']): g for g in rootGlobal}
+
+    # XZ_PLANE (root only): a small yaw about the Z axis through the origin so the
+    # chosen baseline sets the +X direction.  PURE rotation -- the origin is fixed,
+    # so the two baseline points end up with EQUAL Y (parallel to X), not Y = 0.
+    cosT, sinT = 1.0, 0.0
+    xz = spec.get('xz_plane') if spec else None
+    if xz and rootGlobal:
+        rootTag = stitch.project_tag(folderNames[rootIdxN], 'MMSS') if 0 <= rootIdxN < len(folderNames) else None
+        if xz.get('tag') != rootTag:
+            mapErrors.append('XZ_PLANE is only applied on the root project')
+        else:
+            a = rootByNum.get(str(xz['p1']))
+            b = rootByNum.get(str(xz['p2']))
+            if a and b:
+                # Align the vector point<p2> -> point<p1> (8 -> 7) with +X.
+                theta = -math.atan2(a['y'] - b['y'], a['x'] - b['x'])
+                cosT, sinT = math.cos(theta), math.sin(theta)
+            else:
+                mapErrors.append('XZ_PLANE points {}/{} not found in root'.format(xz['p1'], xz['p2']))
+
+    def _rotXY(x, y):
+        return (cosT * x - sinT * y, sinT * x + cosT * y)
+
+    if (cosT, sinT) != (1.0, 0.0):
+        for p in mergedPoints:
+            p['x'], p['y'] = _rotXY(p['x'], p['y'])
+
+    # Separately, 'lowest point at origin' (root-anchored) translates the model so
+    # coordinates stay stable as projects are added.  Computed in the rotated
+    # frame.  Turn this off if you want the origin truly untouched by the stitch.
+    if normalize and rootGlobal:
+        low = min(rootGlobal, key=lambda g: g['z'])
+        sx, sy = _rotXY(low['x'], low['y'])
+        sz = low['z']
+        for p in mergedPoints:
+            p['x'] -= sx
+            p['y'] -= sy
+            p['z'] -= sz
 
     # Write the merged CSV next to the projects.
     outCsv = os.path.join(parentFolder, 'stitched_points.csv')
@@ -746,6 +774,9 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     paramLines.append("   Match tolerance:    {:.2f} cm  (dedupe double captures / merge shared points)".format(tolCm))
     paramLines.append("   Show labels:        {}".format(bool(showLabels)))
     paramLines.append("   Origin at root's lowest pt: {}".format(bool(normalize)))
+    if xz and (cosT, sinT) != (1.0, 0.0):
+        paramLines.append("   XZ_PLANE yaw about origin: {:.3f} deg  (pt {}->{} to +X)".format(
+            math.degrees(math.atan2(sinT, cosT)), xz['p2'], xz['p1']))
     paramLines.append("   Projects included ({}):".format(len(projects)))
     for p in projects:
         paramLines.append("      - {}".format(os.path.basename(p['name'])))
