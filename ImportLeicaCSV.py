@@ -849,15 +849,24 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
 
     # One COMPONENT per project (named by the abbreviation), each holding a sketch
     # (named '<tag> <SKETCH_NAME>') of that project's points, plus its labels.
-    # Putting the points and labels inside the component lets its browser
-    # light-bulb hide both together.  An existing component (by name) is left
-    # untouched, so new projects can be added incrementally without disturbing
-    # references.  Labels are session-only, so they are (re)drawn each run.
-    clearLabels(design)
-    deleteGeneratedSketches(design)   # removes only the legacy single merged sketch
-
+    # Points and labels live in the component, so its browser light-bulb hides
+    # both together.  An existing component (by name) is left untouched, so new
+    # projects are added incrementally without disturbing references -- and only
+    # NEW components incur Fusion's (slow) component-creation cost.
+    import time
     rootComp = design.rootComponent
     identity = adsk.core.Matrix3D.create()
+
+    # Clean up legacy artifacts only: the old single merged sketch and any labels
+    # that were drawn in the root component.  Per-project component labels are left
+    # in place so re-imports don't have to repaint every label.
+    deleteGeneratedSketches(design)
+    try:
+        rcg = rootComp.customGraphicsGroups
+        while rcg.count > 0:
+            rcg.item(0).deleteMe()
+    except Exception:
+        pass
 
     def _componentByName(name):
         comps = design.allComponents
@@ -884,16 +893,21 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
             orderedTags.append(t)
 
     importProgress = _ui.createProgressDialog()
-    importProgress.show('Creating Stitched Points', 'Project %v of %m', 0, len(orderedTags), 0)
+    importProgress.show('Creating Stitched Points', 'Project %v of %m', 1, len(orderedTags), 0)
 
     createdSketches = []
     skippedSketches = []
     labelError = None
     cancelled = False
+    t_geom = 0.0      # time spent creating components/sketches/points
+    t_labels = 0.0    # time spent drawing labels
     for ti, tag in enumerate(orderedTags):
+        importProgress.progressValue = ti + 1            # show 1..N, not 0..N-1
         pts = byTag[tag]
         comp = _componentByName(tag)
-        if comp is None:
+        wasCreated = comp is None
+        if wasCreated:
+            t0 = time.time()
             occ = rootComp.occurrences.addNewComponent(identity)   # identity => world frame
             comp = occ.component
             comp.name = tag
@@ -906,15 +920,19 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
             sk.isComputeDeferred = False
             sk.areProfilesShown = False
             createdSketches.append(comp.name)
+            t_geom += time.time() - t0
         else:
             skippedSketches.append(comp.name)           # leave it (and its references) as-is
-        # Labels live in the project's component, so they hide/show with it.
-        if showLabels:
+        # Labels live in the project's component (session-only).  Only draw them
+        # when the component is new or has none yet (e.g. after a reopen) -- skip
+        # the repaint for components that already have their labels.
+        if showLabels and (wasCreated or comp.customGraphicsGroups.count == 0):
+            t0 = time.time()
             (_lc, _lf, cgGroup, le) = leica.createPointLabels(comp, pts)
             _labelGroups.append(cgGroup)
             if le and not labelError:
                 labelError = le
-        importProgress.progressValue = ti + 1
+            t_labels += time.time() - t0
         if cancelled:
             break
     importProgress.hide()
@@ -934,6 +952,8 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
         lines.append("Created component(s): " + ", ".join(createdSketches))
     if skippedSketches:
         lines.append("Skipped existing component(s), left as-is: " + ", ".join(skippedSketches))
+    lines.append("Timing: component+sketch creation {:.1f}s ({} new), labels {:.1f}s".format(
+        t_geom, len(createdSketches), t_labels))
 
     # Per-link quality.  Vertical tilt should be ~0 deg if every capture was
     # leveled (shared gravity-vertical) -- a good check on that assumption.
