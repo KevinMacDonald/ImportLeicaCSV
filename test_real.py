@@ -33,7 +33,9 @@ EXPECT = {
     'two_point': 0,
     'orphans': 0,
     'measured': 223,
-    'merged': 202,
+    # De-duping is within-project only, so shared cross-project points are kept:
+    # merged = measured - within_dups (223 - 4 = 219).
+    'merged': 219,
     'within_dups': 4,   # accidental duplicate shots removed pre-matching
 }
 

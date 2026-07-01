@@ -1089,13 +1089,19 @@ def dedupe(global_points, tol):
     a single point.  Position is the cluster average; metadata keeps every source
     contribution.  Returns a list of merged points, each:
        {'x','y','z','sources':[{project,num,meta}...], 'count'}
+
+    De-duping is WITHIN a project only: a point never merges with one from a
+    different project, even if they coincide.  Shared points captured in two
+    projects therefore stay as separate points (one per project) -- use layer
+    visibility to show/hide each.  Double captures within a single project still
+    collapse.
     """
-    clusters = []  # each: {'sum':[x,y,z], 'n':int, 'center':(x,y,z), 'sources':[...]}
+    clusters = []  # each: {'sum':[x,y,z], 'n':int, 'center':(x,y,z), 'project', 'sources':[...]}
     for p in global_points:
         pt = (p['x'], p['y'], p['z'])
         placed = False
         for c in clusters:
-            if _dist(pt, c['center']) <= tol:
+            if c['project'] == p['project'] and _dist(pt, c['center']) <= tol:
                 c['sum'][0] += pt[0]; c['sum'][1] += pt[1]; c['sum'][2] += pt[2]
                 c['n'] += 1
                 c['center'] = (c['sum'][0] / c['n'], c['sum'][1] / c['n'], c['sum'][2] / c['n'])
@@ -1104,6 +1110,7 @@ def dedupe(global_points, tol):
                 break
         if not placed:
             clusters.append({'sum': [pt[0], pt[1], pt[2]], 'n': 1, 'center': pt,
+                             'project': p['project'],
                              'sources': [{'project': p['project'], 'num': p['num'], 'meta': p['meta']}]})
 
     merged = []
