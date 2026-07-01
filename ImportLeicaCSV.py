@@ -490,6 +490,10 @@ def parseParentChildMap(path):
         PC <child-tag> --> <parent-tag>   (the 'PC' prefix is optional)
         A <child-point> <parent-point>    (one per shared anchor; attaches to the
                                            most recent parent-child line)
+        BAD <point> [<point> ...]         (points in the current project to omit
+                                           on import -- e.g. obscured by vegetation
+                                           and wildly inaccurate; a BAD point may
+                                           not also be used as an anchor)
 
     A 'SKETCH_NAME: <text>' line names the project introduced by the most recent
     R or PC line (the human-readable layer name), e.g.
@@ -499,11 +503,13 @@ def parseParentChildMap(path):
         SKETCH_NAME: East face from 41st
 
     Tags are the project MM-SS tags.  Returns (spec, errors) where spec =
-    {'root': tag, 'edges': [{'child','parent','anchors':[...]}], 'names': {tag: name}}.
+    {'root': tag, 'edges': [{'child','parent','anchors':[...]}], 'names': {tag: name},
+     'bad': {tag: set(point-nums)}}.
     """
     root = None
     edges = []
     names = {}
+    bad = {}          # {tag: set of point-num strings to omit on import}
     xz_plane = None   # {'tag','p1','p2'}: rotate that project about Z to set orientation
     errors = []
     cur = None        # current edge dict (for A lines)
@@ -554,6 +560,13 @@ def parseParentChildMap(path):
                 cur['anchors'].append((parts[1], parts[2]))
             else:
                 errors.append('line {}: "A" needs <child point> <parent point>'.format(i))
+        elif head == 'BAD':
+            if cur_tag is None:
+                errors.append('line {}: "BAD" before any R/PC line'.format(i))
+            elif len(parts) >= 2:
+                bad.setdefault(cur_tag, set()).update(parts[1:])
+            else:
+                errors.append('line {}: "BAD" needs a point number'.format(i))
         elif '-->' in line:                        # parent-child ('PC' optional)
             body = line[len(parts[0]):].strip() if head == 'PC' else line
             lhs, _, rhs = body.partition('-->')
@@ -570,7 +583,27 @@ def parseParentChildMap(path):
 
     if root is None:
         errors.append('no root line ("R <tag>") found')
-    return {'root': root, 'edges': edges, 'names': names, 'xz_plane': xz_plane}, errors
+
+    # A BAD point must not also be used as an anchor (omitting it would break the
+    # link).  A point can serve as an anchor in either role -- child or parent --
+    # and XZ_PLANE points orient the root, so check all three.
+    anchorsByTag = {}
+    for e in edges:
+        anchorsByTag.setdefault(e['child'], set())
+        anchorsByTag.setdefault(e['parent'], set())
+        for (cn, pn) in e['anchors']:
+            anchorsByTag[e['child']].add(cn)
+            anchorsByTag[e['parent']].add(pn)
+    if xz_plane:
+        anchorsByTag.setdefault(xz_plane['tag'], set()).update(
+            (xz_plane['p1'], xz_plane['p2']))
+    for tag in sorted(bad):
+        for pn in sorted(bad[tag] & anchorsByTag.get(tag, set())):
+            errors.append('point {} in project "{}" is marked BAD but is also used '
+                          'as an anchor -- remove one'.format(pn, tag))
+
+    return {'root': root, 'edges': edges, 'names': names, 'xz_plane': xz_plane,
+            'bad': bad}, errors
 
 
 def sketchNameForTag(spec, tag):
@@ -592,8 +625,8 @@ def buildMergedPoints(merged, tags, tagColors=None):
         tag = tags.get(projFolder, 'proj')
         num = primary['num']
         label = (tag + '_' + num) if num else tag
-        if len(set(s['project'] for s in m['sources'])) > 1:
-            label += '*'                     # cross-project seam (matched to another project)
+        # De-duping is within-project only, so every merged point has a single
+        # source project; shared cross-project points stay separate (no seam).
 
         meta = dict(primary['meta'])         # copy original metadata
         meta['POINT'] = label
@@ -685,6 +718,19 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     folderNames = [p['name'] for p in projects]
     tags = stitch.assign_unique_tags(folderNames, 'MMSS')
 
+    # Omit points flagged BAD in the map (e.g. obscured by vegetation).  Done
+    # before stitching so they can't influence alignment or appear in the import.
+    # (Re-import loads projects fresh each run, so mutating points here is safe.)
+    badByTag = (spec.get('bad') if spec else None) or {}
+    badOmitted = 0
+    if badByTag:
+        for p in projects:
+            bset = badByTag.get(tags[p['name']])
+            if bset:
+                kept = [pt for pt in p['points'] if str(pt['num']) not in bset]
+                badOmitted += len(p['points']) - len(kept)
+                p['points'] = kept
+
     progressDialog = _ui.createProgressDialog()
     progressDialog.show('Stitching Leica Projects',
                         'Placing {} projects...'.format(len(projects)),
@@ -775,7 +821,9 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     paramLines.append("=== Run parameters ===")
     paramLines.append("   Mode:               {}".format(
         "parent-child map (manual anchors)" if mapMode else "single project (root)"))
-    paramLines.append("   Match tolerance:    {:.2f} cm  (dedupe double captures / merge shared points)".format(tolCm))
+    paramLines.append("   Match tolerance:    {:.2f} cm  (align anchors / dedupe double captures within a project)".format(tolCm))
+    if badByTag:
+        paramLines.append("   Bad points omitted: {} (flagged BAD in the map)".format(badOmitted))
     paramLines.append("   Show labels:        {}".format(bool(showLabels)))
     paramLines.append("   Origin at root's lowest pt: {}".format(bool(normalize)))
     if xz and (cosT, sinT) != (1.0, 0.0):
@@ -908,15 +956,18 @@ def stitchLeicaProjects(design, parentFolder, tolCm, showLabels, normalize=True)
     for ti, tag in enumerate(orderedTags):
         importProgress.progressValue = ti + 1            # show 1..N, not 0..N-1
         pts = byTag[tag]
-        comp = _componentByName(tag)
+        # Component shares the sketch's name ('<tag> SKETCH_NAME'), so the
+        # browser shows the same label on the component and the sketch inside it.
+        compName = sketchNameForTag(spec, tag)
+        comp = _componentByName(compName)
         wasCreated = comp is None
         if wasCreated:
             t0 = time.time()
             occ = rootComp.occurrences.addNewComponent(identity)   # identity => world frame
             comp = occ.component
-            comp.name = tag
+            comp.name = compName
             sk = comp.sketches.add(comp.xYConstructionPlane)
-            sk.name = sketchNameForTag(spec, tag)
+            sk.name = compName
             sk.is3D = True
             sk.isComputeDeferred = True
             sk.areProfilesShown = False
@@ -1709,7 +1760,7 @@ def run(context):
         stitchCmdDef = _ui.commandDefinitions.itemById(_STITCH_CMD_ID)
         if stitchCmdDef:
             stitchCmdDef.deleteMe()
-        stitchCmdDef = _ui.commandDefinitions.addButtonDefinition(_STITCH_CMD_ID, 'Stitch Leica Projects', 'Combine several Leica project folders into one de-duplicated point cloud by auto-matching shared points.')
+        stitchCmdDef = _ui.commandDefinitions.addButtonDefinition(_STITCH_CMD_ID, 'Stitch Leica Projects', 'Align several Leica project folders into one point cloud by auto-matching shared points (points are kept per project, not merged across projects).')
         onStitchCreated = StitchCommandCreatedHandler()
         stitchCmdDef.commandCreated.add(onStitchCreated)
         _handlers.append(onStitchCreated)
