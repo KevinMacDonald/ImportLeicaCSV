@@ -208,10 +208,12 @@ def showCopyableText(message):
     _app.fireCustomEvent(_SHOW_TEXT_EVENT_ID)
 
 
-# Shows/hides the point-number labels (custom graphics) without touching the
-# saved sketch points.  If no labels currently exist (e.g. after reopening the
-# document, since custom graphics aren't saved), it rebuilds them from the
-# metadata saved on the points instead.  The action happens on click.
+# Shows/hides the point-number labels (custom graphics) across the WHOLE
+# document, so a single click controls every project's labels at once.  If no
+# labels currently exist (e.g. after reopening the document, since custom
+# graphics aren't saved), it rebuilds them from the metadata saved on the
+# points -- drawing each component's labels back into that component, so their
+# visibility also stays controllable per component via the browser light-bulb.
 class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
     def __init__(self):
         super().__init__()
@@ -219,13 +221,13 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
         try:
             cmd = adsk.core.Command.cast(args.command)
             design = adsk.fusion.Design.cast(_app.activeProduct)
+            if design is None:
+                return
 
-            # Operate on the ACTIVE component only, so labels can be toggled per
-            # layer.  Activate a project's component first (double-click it in the
-            # browser); at the top level there are no labels to toggle.
-            activeComp = design.activeComponent if design else None
+            # Every label in the document (scanning the document, not a session
+            # list, is reload-proof).  Drop handles that are no longer valid.
             groups = []
-            for g in componentLabelGroups(activeComp):
+            for g in allLabelGroups(design):
                 try:
                     _ = g.isVisible      # raises if no longer valid
                     groups.append(g)
@@ -233,7 +235,7 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                     pass
 
             if groups:
-                # Labels exist -> flip their visibility.
+                # Labels exist -> flip them all to a single new state.
                 anyVisible = False
                 for g in groups:
                     try:
@@ -248,17 +250,14 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                     except Exception:
                         pass
                 _app.activeViewport.refresh()
-            elif design is None:
-                pass
             else:
-                # No labels in the active component -> rebuild from its saved points.
-                (count, failures, cgGroup, labelError) = leica.redrawSavedLabels(
-                    design, component=activeComp)
-                if not (count == 0 and cgGroup is None):
+                # No labels anywhere -> rebuild from saved points, per component.
+                (count, failures, labelError) = leica.redrawAllSavedLabels(design)
+                if count > 0:
                     _app.activeViewport.refresh()
-                    # Surface only genuine errors; the action itself is silent.
-                    if labelError:
-                        showCopyableText('First label error:\n' + labelError)
+                # Surface only genuine errors; the action itself is silent.
+                if labelError:
+                    showCopyableText('First label error:\n' + labelError)
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
@@ -279,21 +278,6 @@ def allLabelGroups(design):
             cg = comps.item(ci).customGraphicsGroups
             for gi in range(cg.count):
                 groups.append(cg.item(gi))
-    except Exception:
-        pass
-    return groups
-
-
-# Label (custom-graphics) groups belonging to ONE component -- used so Toggle
-# Labels can act on just the active layer's component.
-def componentLabelGroups(component):
-    groups = []
-    if component is None:
-        return groups
-    try:
-        cg = component.customGraphicsGroups
-        for gi in range(cg.count):
-            groups.append(cg.item(gi))
     except Exception:
         pass
     return groups
@@ -1770,7 +1754,7 @@ def run(context):
         toggleCmdDef = _ui.commandDefinitions.itemById(_TOGGLE_LABELS_CMD_ID)
         if toggleCmdDef:
             toggleCmdDef.deleteMe()
-        toggleCmdDef = _ui.commandDefinitions.addButtonDefinition(_TOGGLE_LABELS_CMD_ID, 'Toggle Leica Point Labels', 'Show or hide the point-number labels (the points stay). Rebuilds them from saved metadata if none exist.')
+        toggleCmdDef = _ui.commandDefinitions.addButtonDefinition(_TOGGLE_LABELS_CMD_ID, 'Toggle Leica Point Labels', 'Show or hide the point-number labels for the whole document (the points stay). Rebuilds them per component from saved metadata if none exist.')
         onToggleCreated = ToggleLabelsCommandCreatedHandler()
         toggleCmdDef.commandCreated.add(onToggleCreated)
         _handlers.append(onToggleCreated)

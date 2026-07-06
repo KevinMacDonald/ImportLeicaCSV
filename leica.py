@@ -364,3 +364,39 @@ def redrawSavedLabels(design, color=(255, 215, 0), component=None):
     colors = [tagColor[text.split('_', 1)[0]] for (text, _x, _y, _z) in items]
 
     return _drawLabels(target, items, None, color, colors=colors)
+
+
+def redrawAllSavedLabels(design, color=(255, 215, 0)):
+    """
+    Rebuild billboard point-number labels for the WHOLE document, drawing each
+    component's labels back into that component (so their visibility stays
+    controllable per component via the browser light-bulb).  Used by Toggle at
+    the top level, so one click restores every project's labels after a reopen.
+
+    Returns (labelCount, labelFailureCount, firstError).
+    """
+    # Distinct components that own saved points, keyed by name (which is also
+    # how redrawSavedLabels selects a component's points, so the two stay in
+    # step).
+    comps = []
+    seen = set()
+    for attr in design.findAttributes(ATTRIBUTE_GROUP, 'POINT'):
+        try:
+            comp = attr.parent.parentSketch.parentComponent
+        except Exception:
+            continue
+        if comp is None or comp.name in seen:
+            continue
+        seen.add(comp.name)
+        comps.append(comp)
+
+    total = 0
+    failures = 0
+    firstError = None
+    for comp in comps:
+        (c, f, _cg, err) = redrawSavedLabels(design, color=color, component=comp)
+        total += c
+        failures += f
+        if err and not firstError:
+            firstError = err
+    return (total, failures, firstError)
