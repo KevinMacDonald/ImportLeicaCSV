@@ -28,8 +28,6 @@ UNIT_STRINGS = {
 
 _IMPORT_CSV_POINTS_CMD_ID = 'hanskellner_insert_csv_points_id'
 _TOGGLE_LABELS_CMD_ID = 'leica_toggle_point_labels_id'
-_HIDE_SKETCHES_CMD_ID = 'leica_hide_all_sketches_id'
-_SHOW_BODIES_CMD_ID = 'leica_show_all_bodies_id'
 _STITCH_CMD_ID = 'leica_stitch_projects_id'
 
 _STITCH_INPUT_TOLERANCE = 'stitchToleranceInputId'
@@ -260,75 +258,6 @@ class ToggleLabelsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 # Surface only genuine errors; the action itself is silent.
                 if labelError:
                     showCopyableText('First label error:\n' + labelError)
-        except:
-            if _ui:
-                _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
-
-
-# One-shot action: turn OFF the light bulb of every sketch in the document, across
-# all components -- internal ones and those pulled in via external references.  Not
-# a toggle; it always hides.  Externally linked content can be read-only, so each
-# sketch is set independently and failures are skipped rather than aborting.
-class HideSketchesCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
-    def __init__(self):
-        super().__init__()
-    def notify(self, args):
-        try:
-            design = adsk.fusion.Design.cast(_app.activeProduct)
-            if design is None:
-                return
-            hidden = 0
-            comps = design.allComponents
-            for ci in range(comps.count):
-                try:
-                    sketches = comps.item(ci).sketches
-                except Exception:
-                    continue
-                for si in range(sketches.count):
-                    try:
-                        sk = sketches.item(si)
-                        if sk.isLightBulbOn:
-                            sk.isLightBulbOn = False
-                            hidden += 1
-                    except Exception:
-                        # e.g. read-only sketch in an externally linked component.
-                        pass
-            if hidden > 0:
-                _app.activeViewport.refresh()
-        except:
-            if _ui:
-                _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
-
-
-# One-shot action: turn ON the light bulb of every solid/surface body in the
-# document, across all components -- internal and externally linked.  Not a toggle;
-# it always shows.  Failures (e.g. read-only external content) are skipped.
-class ShowBodiesCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
-    def __init__(self):
-        super().__init__()
-    def notify(self, args):
-        try:
-            design = adsk.fusion.Design.cast(_app.activeProduct)
-            if design is None:
-                return
-            shown = 0
-            comps = design.allComponents
-            for ci in range(comps.count):
-                try:
-                    bodies = comps.item(ci).bRepBodies
-                except Exception:
-                    continue
-                for bi in range(bodies.count):
-                    try:
-                        body = bodies.item(bi)
-                        if not body.isLightBulbOn:
-                            body.isLightBulbOn = True
-                            shown += 1
-                    except Exception:
-                        # e.g. read-only body in an externally linked component.
-                        pass
-            if shown > 0:
-                _app.activeViewport.refresh()
         except:
             if _ui:
                 _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
@@ -1830,26 +1759,6 @@ def run(context):
         toggleCmdDef.commandCreated.add(onToggleCreated)
         _handlers.append(onToggleCreated)
 
-        # Command to hide every sketch in the document (all components, internal and
-        # externally linked).  One-shot action, not a toggle.
-        hideSketchesCmdDef = _ui.commandDefinitions.itemById(_HIDE_SKETCHES_CMD_ID)
-        if hideSketchesCmdDef:
-            hideSketchesCmdDef.deleteMe()
-        hideSketchesCmdDef = _ui.commandDefinitions.addButtonDefinition(_HIDE_SKETCHES_CMD_ID, 'Hide All Sketches', 'Turn off every sketch in the document, across all components (including externally linked ones).')
-        onHideSketchesCreated = HideSketchesCommandCreatedHandler()
-        hideSketchesCmdDef.commandCreated.add(onHideSketchesCreated)
-        _handlers.append(onHideSketchesCreated)
-
-        # Command to show every body in the document (all components, internal and
-        # externally linked).  One-shot action, not a toggle.
-        showBodiesCmdDef = _ui.commandDefinitions.itemById(_SHOW_BODIES_CMD_ID)
-        if showBodiesCmdDef:
-            showBodiesCmdDef.deleteMe()
-        showBodiesCmdDef = _ui.commandDefinitions.addButtonDefinition(_SHOW_BODIES_CMD_ID, 'Show All Bodies', 'Turn on every body in the document, across all components (including externally linked ones).')
-        onShowBodiesCreated = ShowBodiesCommandCreatedHandler()
-        showBodiesCmdDef.commandCreated.add(onShowBodiesCreated)
-        _handlers.append(onShowBodiesCreated)
-
         # Get the INSERT panel in the MODEL workspace.
         insertPanel = _ui.allToolbarPanels.itemById(_INSERT_PANEL_ID)
 
@@ -1866,20 +1775,6 @@ def run(context):
             toggleBtnControl = insertPanel.controls.addCommand(toggleCmdDef)
             toggleBtnControl.isPromotedByDefault = False
             toggleBtnControl.isPromoted = False
-
-        # Add the hide-all-sketches button to the panel.
-        hideSketchesBtnControl = insertPanel.controls.itemById(_HIDE_SKETCHES_CMD_ID)
-        if not hideSketchesBtnControl:
-            hideSketchesBtnControl = insertPanel.controls.addCommand(hideSketchesCmdDef)
-            hideSketchesBtnControl.isPromotedByDefault = False
-            hideSketchesBtnControl.isPromoted = False
-
-        # Add the show-all-bodies button to the panel.
-        showBodiesBtnControl = insertPanel.controls.itemById(_SHOW_BODIES_CMD_ID)
-        if not showBodiesBtnControl:
-            showBodiesBtnControl = insertPanel.controls.addCommand(showBodiesCmdDef)
-            showBodiesBtnControl.isPromotedByDefault = False
-            showBodiesBtnControl.isPromoted = False
 
         if context['IsApplicationStartup'] is False:
             _ui.messageBox('The "Stitch Leica Projects" command has been\nadded to the INSERT panel dropdown.')
@@ -1924,24 +1819,6 @@ def stop(context):
         toggleCmdDef = _ui.commandDefinitions.itemById(_TOGGLE_LABELS_CMD_ID)
         if toggleCmdDef:
             toggleCmdDef.deleteMe()
-
-        # Remove the hide-all-sketches button and command definition.
-        hideSketchesBtnControl = insertPanel.controls.itemById(_HIDE_SKETCHES_CMD_ID)
-        if hideSketchesBtnControl:
-            hideSketchesBtnControl.deleteMe()
-
-        hideSketchesCmdDef = _ui.commandDefinitions.itemById(_HIDE_SKETCHES_CMD_ID)
-        if hideSketchesCmdDef:
-            hideSketchesCmdDef.deleteMe()
-
-        # Remove the show-all-bodies button and command definition.
-        showBodiesBtnControl = insertPanel.controls.itemById(_SHOW_BODIES_CMD_ID)
-        if showBodiesBtnControl:
-            showBodiesBtnControl.deleteMe()
-
-        showBodiesCmdDef = _ui.commandDefinitions.itemById(_SHOW_BODIES_CMD_ID)
-        if showBodiesCmdDef:
-            showBodiesCmdDef.deleteMe()
 
         # Also remove the copyable-text helper command definition.
         showTextCmdDef = _ui.commandDefinitions.itemById(_SHOW_TEXT_CMD_ID)
